@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Indian Stock Analyzer</title>
+    <link rel="stylesheet" href="styles.css?v=20260704-fix1" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">NSE/BSE market desk</p>
+          <h1>Indian Stock Analyzer</h1>
+        </div>
+        <form id="search-form" class="search">
+          <input id="stock-input" value="TCS" aria-label="Stock name or symbol" placeholder="TCS, RELIANCE, Tata Motors" />
+          <select id="period-input" aria-label="History period">
+            <option value="1y">1Y</option>
+            <option value="2y" selected>2Y</option>
+            <option value="5y">5Y</option>
+          </select>
+          <button type="submit">Analyze</button>
+        </form>
+      </section>
+
+      <section id="status" class="status">Enter an Indian stock name or symbol to begin.</section>
+
+      <section class="watchlist-panel collapsed" id="watchlist-panel">
+        <div class="panel-head">
+          <div>
+            <h3>Potential Watchlist</h3>
+            <p id="watchlist-status">Open when you want ranked short-term and long-term setups</p>
+          </div>
+          <div class="watchlist-actions">
+            <button id="toggle-watchlist" class="secondary-button" type="button">Open Watchlist</button>
+            <button id="refresh-watchlist" class="secondary-button" type="button">Refresh</button>
+          </div>
+        </div>
+        <div class="watchlist-content">
+          <div class="watchlist-tabs" aria-label="Watchlist ranking">
+            <button class="watchlist-tab active" type="button" data-watchlist="short_term">Short Term</button>
+            <button class="watchlist-tab" type="button" data-watchlist="long_term">Long Term</button>
+            <button class="watchlist-tab" type="button" data-watchlist="balanced">Balanced</button>
+          </div>
+          <div id="watchlist-grid" class="watchlist-grid"></div>
+        </div>
+      </section>
+
+      <section id="result" class="result hidden">
+        <div class="summary">
+          <div class="identity">
+            <p id="symbol" class="symbol"></p>
+            <h2 id="company"></h2>
+            <p id="price" class="price"></p>
+          </div>
+          <div id="action-card" class="action-card">
+            <p class="label">Model view</p>
+            <strong id="action"></strong>
+            <span id="confidence"></span>
+          </div>
+        </div>
+
+        <section class="levels">
+          <div>
+            <span>Buy range</span>
+            <strong id="buy-range"></strong>
+          </div>
+          <div>
+            <span>Hold target</span>
+            <strong id="hold-target"></strong>
+          </div>
+          <div>
+            <span>Take profit</span>
+            <strong id="take-profit"></strong>
+          </div>
+          <div>
+            <span>Stop loss</span>
+            <strong id="stop-loss"></strong>
+          </div>
+        </section>
+
+        <section class="grid">
+          <article class="panel chart-panel">
+            <div class="panel-head">
+              <div>
+                <h3>Candlestick Chart</h3>
+                <p id="chart-subtitle">Daily candles with zones and trendline</p>
+              </div>
+              <div class="timeframe-tabs" aria-label="Chart timeframe">
+                <button class="timeframe-tab active" type="button" data-timeframe="daily">Daily</button>
+                <button class="timeframe-tab" type="button" data-timeframe="weekly">Weekly</button>
+                <button class="timeframe-tab" type="button" data-timeframe="monthly">Monthly</button>
+              </div>
+            </div>
+            <div id="ohlc-strip" class="ohlc-strip"></div>
+            <div id="price-chart" class="chart"></div>
+            <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+            <div class="legend-row">
+              <span><i class="legend up"></i>Bull candle</span>
+              <span><i class="legend down"></i>Bear candle</span>
+              <span><i class="legend demand"></i>Demand</span>
+              <span><i class="legend supply"></i>Supply</span>
+              <span><i class="legend trend"></i>Trendline</span>
+            </div>
+          </article>
+
+          <article class="panel zone-panel">
+            <div class="panel-head">
+              <div>
+                <h3>Demand & Supply</h3>
+                <p id="zone-subtitle">Daily zone map</p>
+              </div>
+            </div>
+            <div id="zone-grid" class="zone-grid"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h3>Technical Snapshot</h3>
+              <p>Trend and momentum</p>
+            </div>
+            <div id="technical-grid" class="metric-grid"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h3>Fundamentals</h3>
+              <p>Valuation and quality</p>
+            </div>
+            <div id="fundamental-grid" class="metric-grid"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h3>Past Movement</h3>
+              <p>Returns and risk</p>
+            </div>
+            <div id="movement-grid" class="metric-grid"></div>
+          </article>
+
+          <article class="panel wide">
+            <div class="panel-head">
+              <h3>Decision Notes</h3>
+              <p>Why the model scored it this way</p>
+            </div>
+            <div id="notes" class="notes"></div>
+          </article>
+
+          <article class="panel wide">
+            <div class="panel-head">
+              <h3>Latest News</h3>
+              <p>Yahoo Finance headlines</p>
+            </div>
+            <div id="news" class="news"></div>
+          </article>
+        </section>
+
+        <section id="warnings" class="warnings hidden"></section>
+      </section>
+    </main>
+
+    <script src="app.js?v=20260704-fix1" defer></script>
+  </body>
+</html>
