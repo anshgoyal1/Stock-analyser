@@ -1,0 +1,412 @@
+"""Thread-safe SQLite caching and search history store for Stock Analyzer."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_DB_PATH = ROOT / "data" / "stock_cache.db"
+
+DEFAULT_TTLS = {
+    "search": 24 * 60 * 60,       # 24 hours
+    "history": 10 * 60,           # 10 minutes
+    "fundamentals": 6 * 60 * 60,  # 6 hours
+    "news": 30 * 60,              # 30 minutes
+    "analysis": 10 * 60,          # 10 minutes
+    "watchlist": 15 * 60,         # 15 minutes
+}
+
+_WRITE_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[str] = set()
+
+
+def get_db_path() -> Path:
+    custom = os.environ.get("STOCK_ANALYZER_CACHE_DB")
+    return Path(custom).expanduser().resolve() if custom else DEFAULT_DB_PATH
+
+
+def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path or get_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    _ensure_schema(conn, str(path))
+    return conn
+
+
+def _ensure_schema(conn: sqlite3.Connection, path_key: str) -> None:
+    if path_key in _INITIALIZED_PATHS:
+        return
+    with _WRITE_LOCK:
+        if path_key in _INITIALIZED_PATHS:
+            return
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS kv_cache (
+                namespace TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (namespace, cache_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_kv_cache_expires
+                ON kv_cache (expires_at);
+
+            CREATE TABLE IF NOT EXISTS recent_searches (
+                symbol TEXT PRIMARY KEY,
+                query TEXT NOT NULL,
+                company_name TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'INR',
+                current_price REAL,
+                action TEXT,
+                combined_score REAL,
+                searched_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_recent_searches_time
+                ON recent_searches (searched_at DESC);
+
+            CREATE TABLE IF NOT EXISTS pinned_watchlist (
+                symbol TEXT PRIMARY KEY,
+                ticker TEXT NOT NULL,
+                name TEXT NOT NULL,
+                exchange TEXT NOT NULL DEFAULT 'NSE',
+                category TEXT NOT NULL DEFAULT 'Stocks',
+                added_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pinned_watchlist_time
+                ON pinned_watchlist (added_at DESC);
+            """
+        )
+        conn.commit()
+        _INITIALIZED_PATHS.add(path_key)
+
+
+def _format_iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def cache_get(
+    namespace: str,
+    cache_key: str,
+    *,
+    allow_expired: bool = False,
+    db_path: Path | None = None,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Fetch a cached JSON value and cache metadata. Returns (None, meta) on miss."""
+    now = time.time()
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT value_json, created_at, expires_at, hit_count
+            FROM kv_cache
+            WHERE namespace = ? AND cache_key = ?
+            """,
+            (namespace, cache_key),
+        ).fetchone()
+
+        if row is None:
+            return None, {"hit": False, "source": "live"}
+
+        created_at = float(row["created_at"])
+        expires_at = float(row["expires_at"])
+        if not allow_expired and expires_at <= now:
+            return None, {"hit": False, "source": "live", "expired": True}
+
+        with _WRITE_LOCK:
+            conn.execute(
+                """
+                UPDATE kv_cache
+                SET hit_count = hit_count + 1
+                WHERE namespace = ? AND cache_key = ?
+                """,
+                (namespace, cache_key),
+            )
+            conn.commit()
+
+        value = json.loads(row["value_json"])
+        meta = {
+            "hit": True,
+            "source": "sqlite",
+            "cached_at": _format_iso(created_at),
+            "expires_at": _format_iso(expires_at),
+            "age_seconds": max(0, int(now - created_at)),
+            "ttl_remaining_seconds": max(0, int(expires_at - now)),
+            "hits": int(row["hit_count"]) + 1,
+        }
+        return value, meta
+    finally:
+        conn.close()
+
+
+def cache_set(
+    namespace: str,
+    cache_key: str,
+    value: Any,
+    ttl_seconds: int | None = None,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Store a JSON-serializable value in SQLite cache and return metadata."""
+    now = time.time()
+    ttl = ttl_seconds if ttl_seconds is not None else DEFAULT_TTLS.get(namespace, 600)
+    expires_at = now + max(1, int(ttl))
+    serialized = json.dumps(value, separators=(",", ":"))
+
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            conn.execute(
+                """
+                INSERT INTO kv_cache (namespace, cache_key, value_json, created_at, expires_at, hit_count)
+                VALUES (?, ?, ?, ?, ?, 0)
+                ON CONFLICT(namespace, cache_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    hit_count = 0
+                """,
+                (namespace, cache_key, serialized, now, expires_at),
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "hit": False,
+        "source": "live",
+        "cached_at": _format_iso(now),
+        "expires_at": _format_iso(expires_at),
+        "age_seconds": 0,
+        "ttl_remaining_seconds": max(1, int(ttl)),
+        "hits": 0,
+    }
+
+
+def purge_expired(db_path: Path | None = None) -> int:
+    """Remove expired entries from kv_cache."""
+    now = time.time()
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            cursor = conn.execute("DELETE FROM kv_cache WHERE expires_at <= ?", (now,))
+            conn.commit()
+            return int(cursor.rowcount)
+    finally:
+        conn.close()
+
+
+def clear_cache(namespace: str | None = None, db_path: Path | None = None) -> int:
+    """Clear all cache entries or entries for a specific namespace."""
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            if namespace:
+                cursor = conn.execute("DELETE FROM kv_cache WHERE namespace = ?", (namespace,))
+            else:
+                cursor = conn.execute("DELETE FROM kv_cache")
+            conn.commit()
+            return int(cursor.rowcount)
+    finally:
+        conn.close()
+
+
+def record_recent_search(payload: dict[str, Any], db_path: Path | None = None) -> None:
+    """Record or update a stock in recent_searches (keep latest 12)."""
+    symbol = str(payload.get("symbol") or "").strip()
+    if not symbol:
+        return
+    now = time.time()
+    rec = payload.get("recommendation") or {}
+    scoring = payload.get("scoring") or {}
+
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            conn.execute(
+                """
+                INSERT INTO recent_searches (
+                    symbol, query, company_name, currency, current_price, action, combined_score, searched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    query = excluded.query,
+                    company_name = excluded.company_name,
+                    currency = excluded.currency,
+                    current_price = excluded.current_price,
+                    action = excluded.action,
+                    combined_score = excluded.combined_score,
+                    searched_at = excluded.searched_at
+                """,
+                (
+                    symbol,
+                    str(payload.get("query") or symbol),
+                    str(payload.get("company_name") or symbol),
+                    str(payload.get("currency") or "INR"),
+                    payload.get("current_price"),
+                    rec.get("action"),
+                    scoring.get("combined_weighted_score"),
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM recent_searches
+                WHERE symbol NOT IN (
+                    SELECT symbol FROM recent_searches ORDER BY searched_at DESC LIMIT 12
+                )
+                """
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def get_recent_searches(limit: int = 8, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return most recently analyzed symbols."""
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, query, company_name, currency, current_price, action, combined_score, searched_at
+            FROM recent_searches
+            ORDER BY searched_at DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [
+            {
+                "symbol": row["symbol"],
+                "query": row["query"],
+                "company_name": row["company_name"],
+                "currency": row["currency"],
+                "current_price": row["current_price"],
+                "action": row["action"],
+                "combined_score": row["combined_score"],
+                "searched_at": _format_iso(float(row["searched_at"])),
+            }
+            for row in rows
+        ]
+    finally:
+        conn.close()
+
+
+def get_pinned_watchlist(db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return user-pinned watchlist instruments from SQLite."""
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, ticker, name, exchange, category, added_at
+            FROM pinned_watchlist
+            ORDER BY added_at DESC
+            """
+        ).fetchall()
+        return [
+            {
+                "symbol": row["symbol"],
+                "ticker": row["ticker"],
+                "name": row["name"],
+                "exchange": row["exchange"],
+                "category": row["category"],
+                "added_at": _format_iso(float(row["added_at"])),
+            }
+            for row in rows
+        ]
+    finally:
+        conn.close()
+
+
+def toggle_pinned_watchlist(
+    symbol: str,
+    name: str = "",
+    exchange: str = "NSE",
+    category: str = "Stocks",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Toggle a symbol in pinned_watchlist and return updated state."""
+    clean_sym = symbol.strip().upper()
+    ticker = clean_sym.lstrip("^").rsplit(".", 1)[0]
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            existing = conn.execute(
+                "SELECT symbol FROM pinned_watchlist WHERE symbol = ?",
+                (clean_sym,),
+            ).fetchone()
+            if existing:
+                conn.execute("DELETE FROM pinned_watchlist WHERE symbol = ?", (clean_sym,))
+                pinned = False
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO pinned_watchlist (symbol, ticker, name, exchange, category, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_sym, ticker, name or clean_sym, exchange, category, time.time()),
+                )
+                pinned = True
+            conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "symbol": clean_sym,
+        "pinned": pinned,
+        "items": get_pinned_watchlist(db_path=db_path),
+    }
+
+
+def get_cache_stats(db_path: Path | None = None) -> dict[str, Any]:
+    """Return SQLite cache statistics by namespace and database file size."""
+    path = db_path or get_db_path()
+    now = time.time()
+    conn = _connect(path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                namespace,
+                COUNT(*) AS total_entries,
+                SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END) AS active_entries,
+                COALESCE(SUM(hit_count), 0) AS total_hits
+            FROM kv_cache
+            GROUP BY namespace
+            ORDER BY namespace
+            """,
+            (now,),
+        ).fetchall()
+        namespaces = {
+            row["namespace"]: {
+                "total": int(row["total_entries"]),
+                "active": int(row["active_entries"] or 0),
+                "hits": int(row["total_hits"] or 0),
+            }
+            for row in rows
+        }
+        total_active = sum(item["active"] for item in namespaces.values())
+        total_entries = sum(item["total"] for item in namespaces.values())
+        total_hits = sum(item["hits"] for item in namespaces.values())
+        size_bytes = path.stat().st_size if path.exists() else 0
+        return {
+            "db_path": str(path),
+            "size_bytes": size_bytes,
+            "total_entries": total_entries,
+            "active_entries": total_active,
+            "total_hits": total_hits,
+            "namespaces": namespaces,
+        }
+    finally:
+        conn.close()

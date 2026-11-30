@@ -18,7 +18,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,9 @@ import pandas as pd
 import requests
 import yfinance as yf
 from curl_cffi import requests as curl_requests
+
+from cache_db import cache_get, cache_set, record_recent_search
+from stock_search import fuzzy_search_stocks, upsert_instrument
 
 
 @dataclass
@@ -48,6 +51,7 @@ class AnalysisResult:
     timeframe_charts: dict[str, Any]
     data_warnings: list[str]
     chart_path: str | None
+    cache: dict[str, Any] = field(default_factory=dict)
 
 
 YAHOO_HEADERS = {
@@ -233,10 +237,48 @@ def parse_args() -> argparse.Namespace:
             "when a certificate-chain error occurs."
         ),
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass SQLite local cache and fetch fresh market data.",
+    )
     return parser.parse_args()
 
 
-def symbol_candidates(query: str, ssl_verify: str = "auto", warnings: list[str] | None = None) -> list[str]:
+def _serialize_history(df: pd.DataFrame) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for idx, row in df.iterrows():
+        records.append(
+            {
+                "date": idx.isoformat(),
+                "Open": safe_float(row.get("Open")),
+                "High": safe_float(row.get("High")),
+                "Low": safe_float(row.get("Low")),
+                "Close": safe_float(row.get("Close")),
+                "Adj Close": safe_float(row.get("Adj Close")),
+                "Volume": safe_float(row.get("Volume")),
+            }
+        )
+    return records
+
+
+def _deserialize_history(records: list[dict[str, Any]]) -> pd.DataFrame:
+    df = pd.DataFrame(records)
+    if df.empty:
+        return df
+    df["Date"] = pd.to_datetime(df["date"], format="ISO8601")
+    if df["Date"].dt.tz is not None:
+        df["Date"] = df["Date"].dt.tz_localize(None)
+    df = df.drop(columns=["date"]).set_index("Date").sort_index()
+    return df.dropna(subset=["Close"]).copy()
+
+
+def symbol_candidates(
+    query: str,
+    ssl_verify: str = "auto",
+    warnings: list[str] | None = None,
+    use_cache: bool = True,
+) -> list[str]:
     raw = query.strip()
     if not raw:
         return []
@@ -245,10 +287,26 @@ def symbol_candidates(query: str, ssl_verify: str = "auto", warnings: list[str] 
     if "." in raw:
         return [raw.upper()]
 
+    cache_key = raw.lower()
+    if use_cache:
+        cached, _ = cache_get("search", cache_key)
+        if isinstance(cached, list) and cached:
+            return cached
+
     cleaned = re.sub(r"[^A-Za-z0-9]", "", raw).upper()
     candidates: list[str] = []
+
+    fuzzy_hits = fuzzy_search_stocks(raw, limit=6, include_remote=False)
+    for hit in fuzzy_hits:
+        if hit["score"] >= 95.0:
+            candidates.append(hit["symbol"])
+
     if cleaned:
         candidates.extend([f"{cleaned}.NS", f"{cleaned}.BO"])
+
+    for hit in fuzzy_hits:
+        if hit["score"] >= 62.0:
+            candidates.append(hit["symbol"])
 
     try:
         payload = yahoo_get_json(
@@ -273,6 +331,9 @@ def symbol_candidates(query: str, ssl_verify: str = "auto", warnings: list[str] 
         if item not in seen:
             seen.add(item)
             uniq.append(item)
+
+    if uniq:
+        cache_set("search", cache_key, uniq)
     return uniq
 
 
@@ -282,7 +343,14 @@ def fetch_yahoo_history(
     interval: str,
     ssl_verify: str,
     warnings: list[str],
+    use_cache: bool = True,
 ) -> pd.DataFrame:
+    cache_key = f"{symbol.upper()}:{period}:{interval}"
+    if use_cache:
+        cached, _ = cache_get("history", cache_key)
+        if isinstance(cached, list) and cached:
+            return _deserialize_history(cached)
+
     payload = yahoo_get_json(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
         {"range": period, "interval": interval, "events": "div,splits"},
@@ -321,7 +389,10 @@ def fetch_yahoo_history(
         raise RuntimeError("Yahoo chart response was empty.")
 
     df = df.set_index("Date").sort_index()
-    return df.dropna(subset=["Close"]).copy()
+    clean_df = df.dropna(subset=["Close"]).copy()
+    if not clean_df.empty:
+        cache_set("history", cache_key, _serialize_history(clean_df))
+    return clean_df
 
 
 def fetch_best_ticker(
@@ -330,17 +401,23 @@ def fetch_best_ticker(
     interval: str,
     ssl_verify: str = "auto",
     warnings: list[str] | None = None,
-) -> tuple[str, yf.Ticker, pd.DataFrame]:
-    best: tuple[str, yf.Ticker, pd.DataFrame] | None = None
+    use_cache: bool = True,
+) -> tuple[str, yf.Ticker | None, pd.DataFrame]:
+    best: tuple[str, yf.Ticker | None, pd.DataFrame] | None = None
     warnings = warnings if warnings is not None else []
 
     for symbol in candidates:
-        ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)
+        ticker: yf.Ticker | None = None
         try:
-            hist = fetch_yahoo_history(symbol, period, interval, ssl_verify, warnings)
+            hist = fetch_yahoo_history(symbol, period, interval, ssl_verify, warnings, use_cache=use_cache)
         except Exception:
             try:
+                ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)
                 hist = ticker.history(period=period, interval=interval, auto_adjust=False)
+                if hist is not None and not hist.empty:
+                    clean = hist.dropna(subset=["Close"]).copy()
+                    if not clean.empty:
+                        cache_set("history", f"{symbol.upper()}:{period}:{interval}", _serialize_history(clean))
             except Exception:
                 continue
 
@@ -524,11 +601,25 @@ def calculate_technicals(hist: pd.DataFrame) -> dict[str, Any]:
 
 def extract_fundamentals(
     symbol: str,
-    ticker: yf.Ticker,
+    ticker: yf.Ticker | None,
     ssl_verify: str = "auto",
     warnings: list[str] | None = None,
+    use_cache: bool = True,
 ) -> tuple[str, str, dict[str, Any]]:
     warnings = warnings if warnings is not None else []
+    cache_key = symbol.upper()
+    if use_cache:
+        cached, _ = cache_get("fundamentals", cache_key)
+        if isinstance(cached, dict) and "fundamentals" in cached:
+            return (
+                str(cached.get("company_name") or symbol),
+                str(cached.get("currency") or "INR"),
+                cached["fundamentals"],
+            )
+
+    if ticker is None:
+        ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)
+
     info = {}
     modules: dict[str, Any] = {}
 
@@ -613,6 +704,11 @@ def extract_fundamentals(
         "eps_trailing": pick(stats.get("trailingEps"), info.get("trailingEps")),
         "eps_forward": pick(stats.get("forwardEps"), info.get("forwardEps")),
     }
+    cache_set(
+        "fundamentals",
+        cache_key,
+        {"company_name": company_name, "currency": currency, "fundamentals": fundamentals},
+    )
     return company_name, currency, fundamentals
 
 
@@ -983,7 +1079,14 @@ def fetch_news(
     ssl_verify: str,
     warnings: list[str],
     limit: int = 8,
+    use_cache: bool = True,
 ) -> list[dict[str, Any]]:
+    cache_key = f"{symbol.upper()}:{limit}"
+    if use_cache:
+        cached, _ = cache_get("news", cache_key)
+        if isinstance(cached, list):
+            return cached[:limit]
+
     news: list[dict[str, Any]] = []
     try:
         text = yahoo_get_text(
@@ -1018,7 +1121,9 @@ def fetch_news(
         pass
 
     if news:
-        return news[:limit]
+        result_news = news[:limit]
+        cache_set("news", cache_key, result_news)
+        return result_news
 
     try:
         payload = yahoo_get_json(
@@ -1044,7 +1149,31 @@ def fetch_news(
     except Exception as exc:
         warnings.append(f"News fetch failed. ({exc})")
 
-    return news[:limit]
+    result_news = news[:limit]
+    if result_news:
+        cache_set("news", cache_key, result_news)
+    return result_news
+
+
+def _result_from_payload(payload: dict[str, Any], cache_meta: dict[str, Any]) -> AnalysisResult:
+    return AnalysisResult(
+        query=str(payload.get("query") or ""),
+        symbol=str(payload.get("symbol") or ""),
+        company_name=str(payload.get("company_name") or ""),
+        currency=str(payload.get("currency") or "INR"),
+        current_price=float(payload["current_price"]),
+        fundamentals=payload.get("fundamentals") or {},
+        technicals=payload.get("technicals") or {},
+        scoring=payload.get("scoring") or {},
+        recommendation=payload.get("recommendation") or {},
+        news=payload.get("news") or [],
+        historical_movements=payload.get("historical_movements") or {},
+        chart_data=payload.get("chart_data") or [],
+        timeframe_charts=payload.get("timeframe_charts") or {},
+        data_warnings=payload.get("data_warnings") or [],
+        chart_path=payload.get("chart_path"),
+        cache=cache_meta,
+    )
 
 
 def analyze(
@@ -1053,15 +1182,25 @@ def analyze(
     interval: str,
     with_chart: bool,
     ssl_verify: str = "auto",
+    use_cache: bool = True,
 ) -> AnalysisResult:
+    analysis_key = f"{stock_query.strip().upper()}:{period}:{interval}:{ssl_verify}"
+    if use_cache and not with_chart:
+        cached_payload, cache_meta = cache_get("analysis", analysis_key)
+        if isinstance(cached_payload, dict) and cached_payload.get("symbol"):
+            record_recent_search(cached_payload)
+            return _result_from_payload(cached_payload, cache_meta)
+
     data_warnings: list[str] = []
-    candidates = symbol_candidates(stock_query, ssl_verify, data_warnings)
+    candidates = symbol_candidates(stock_query, ssl_verify, data_warnings, use_cache=use_cache)
     if not candidates:
         raise ValueError("Could not derive a valid symbol. Try e.g. RELIANCE, TCS.NS.")
 
-    symbol, ticker, hist = fetch_best_ticker(candidates, period, interval, ssl_verify, data_warnings)
+    symbol, ticker, hist = fetch_best_ticker(
+        candidates, period, interval, ssl_verify, data_warnings, use_cache=use_cache
+    )
     company_name, currency, fundamentals = extract_fundamentals(
-        symbol, ticker, ssl_verify, data_warnings
+        symbol, ticker, ssl_verify, data_warnings, use_cache=use_cache
     )
     technicals = calculate_technicals(hist)
 
@@ -1080,13 +1219,13 @@ def analyze(
     historical_movements = calculate_historical_movements(technicals["hist_with_indicators"])
     chart_data = build_chart_data(technicals["hist_with_indicators"])
     timeframe_charts = build_timeframe_charts(technicals["hist_with_indicators"])
-    news = fetch_news(symbol, company_name, ssl_verify, data_warnings)
+    news = fetch_news(symbol, company_name, ssl_verify, data_warnings, use_cache=use_cache)
 
     technicals.pop("hist_with_indicators", None)
     scoring["fundamental_notes"] = f_notes
     scoring["technical_notes"] = t_notes
 
-    return AnalysisResult(
+    result = AnalysisResult(
         query=stock_query,
         symbol=symbol,
         company_name=company_name,
@@ -1103,6 +1242,12 @@ def analyze(
         data_warnings=list(dict.fromkeys(data_warnings)),
         chart_path=chart_path,
     )
+    payload = result_to_payload(result)
+    cache_meta = cache_set("analysis", analysis_key, payload)
+    result.cache = cache_meta
+    record_recent_search(payload)
+    upsert_instrument(symbol, company_name, source="analyzed")
+    return result
 
 
 def result_to_payload(result: AnalysisResult) -> dict[str, Any]:
@@ -1122,6 +1267,7 @@ def result_to_payload(result: AnalysisResult) -> dict[str, Any]:
         "timeframe_charts": result.timeframe_charts,
         "data_warnings": result.data_warnings,
         "chart_path": result.chart_path,
+        "cache": result.cache,
     }
 
 
@@ -1169,11 +1315,16 @@ def watchlist_notes(
     return notes[:4] or ["Ranks well on the combined model score."]
 
 
-def evaluate_watchlist_symbol(symbol: str, ssl_verify: str = "auto") -> dict[str, Any]:
+def evaluate_watchlist_symbol(
+    symbol: str,
+    ssl_verify: str = "auto",
+    use_cache: bool = True,
+) -> dict[str, Any]:
     warnings: list[str] = []
-    ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)
-    hist = fetch_yahoo_history(symbol, "2y", "1d", ssl_verify, warnings)
-    company_name, currency, fundamentals = extract_fundamentals(symbol, ticker, ssl_verify, warnings)
+    hist = fetch_yahoo_history(symbol, "2y", "1d", ssl_verify, warnings, use_cache=use_cache)
+    company_name, currency, fundamentals = extract_fundamentals(
+        symbol, None, ssl_verify, warnings, use_cache=use_cache
+    )
     technicals = calculate_technicals(hist)
     current_price = technicals["latest_close"]
     if current_price is None:
@@ -1281,14 +1432,24 @@ def build_watchlist(
     ssl_verify: str = "auto",
     universe: list[str] | None = None,
     limit: int = 8,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
+    cache_key = f"{ssl_verify}:{limit}"
+    if use_cache and universe is None:
+        cached_payload, cache_meta = cache_get("watchlist", cache_key)
+        if isinstance(cached_payload, dict) and "short_term" in cached_payload:
+            payload = dict(cached_payload)
+            payload["cached"] = True
+            payload["cache"] = cache_meta
+            return payload
+
     symbols = universe or DEFAULT_WATCHLIST_UNIVERSE
     candidates: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {
-            executor.submit(evaluate_watchlist_symbol, symbol, ssl_verify): symbol
+            executor.submit(evaluate_watchlist_symbol, symbol, ssl_verify, use_cache): symbol
             for symbol in symbols
         }
         for future in as_completed(futures):
@@ -1302,7 +1463,7 @@ def build_watchlist(
     long_term = sorted(candidates, key=lambda item: item["long_score"], reverse=True)[:limit]
     balanced = sorted(candidates, key=lambda item: item["combined_score"], reverse=True)[:limit]
 
-    return {
+    payload = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "universe_count": len(symbols),
         "analyzed_count": len(candidates),
@@ -1317,6 +1478,11 @@ def build_watchlist(
             "margins and trend quality."
         ),
     }
+    if universe is None:
+        cache_meta = cache_set("watchlist", cache_key, payload)
+        payload["cached"] = False
+        payload["cache"] = cache_meta
+    return payload
 
 
 def print_report(result: AnalysisResult) -> None:
@@ -1428,7 +1594,14 @@ def print_report(result: AnalysisResult) -> None:
 
 def main() -> None:
     args = parse_args()
-    result = analyze(args.stock, args.period, args.interval, args.chart, args.ssl_verify)
+    result = analyze(
+        args.stock,
+        args.period,
+        args.interval,
+        args.chart,
+        args.ssl_verify,
+        use_cache=not args.no_cache,
+    )
     payload = result_to_payload(result)
 
     if args.output:
