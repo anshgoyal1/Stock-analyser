@@ -61,7 +61,13 @@ def normalize_public_host(value: str) -> str:
 # not listed resolves to this box and is then refused.
 ALLOWED_PUBLIC_HOSTS = frozenset(
     host
-    for host in (normalize_public_host(part) for part in (os.environ.get("PUBLIC_HOSTS") or "").split(","))
+    for host in (
+        normalize_public_host(part)
+        for part in (
+            *(os.environ.get("PUBLIC_HOSTS") or "").split(","),
+            os.environ.get("RENDER_EXTERNAL_HOSTNAME") or "",
+        )
+    )
     if host
 )
 
@@ -455,6 +461,10 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             self.send_json(payload)
             return
 
+        if parsed.path == "/healthz":
+            self.send_json({"status": "ok"})
+            return
+
         if parsed.path == "/api/cache":
             self.send_json(get_cache_stats())
             return
@@ -480,8 +490,8 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local stock analyzer UI.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", default=8000, type=int)
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", default=int(os.environ.get("PORT", "8000")), type=int)
     args = parser.parse_args()
 
     threading.Thread(target=sync_nse_master_catalog, daemon=True).start()
