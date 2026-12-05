@@ -1,0 +1,42 @@
+[Unit]
+Description=Indian stock analyzer (local web UI + day trade desk)
+Documentation=https://github.com/anshgoyal1/Stock-analyser
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/stock-analyser
+
+# Replace with the hostname Caddy serves. Comma separate several. The write guard
+# in web_app.py accepts loopback plus exactly these names, nothing else.
+Environment=PUBLIC_HOSTS=trade.example.com
+
+Environment=PYTHONUNBUFFERED=1
+# matplotlib writes its font cache under the working directory.
+Environment=MPLCONFIGDIR=/opt/stock-analyser/.cache/matplotlib
+
+# Bind to loopback only: Caddy terminates TLS and proxies to this port.
+ExecStart=/opt/stock-analyser/.venv/bin/python web_app.py --host 127.0.0.1 --port 8000
+
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+# Keep the code read-only; only the cache DB, charts and matplotlib cache are writable.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/stock-analyser/data /opt/stock-analyser/charts /opt/stock-analyser/.cache
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+# Replace trade.example.com with your own hostname, and point its DNS A record at the
+# instance before starting Caddy: it provisions the certificate on first request.
+#
+# Caddy preserves the incoming Host header when proxying, which is what the write
+# guard in web_app.py checks against PUBLIC_HOSTS. Do not rewrite it.
+
+{
+	email you@example.com
+}
+
+trade.example.com {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:8000 {
+		header_up X-Forwarded-For {remote_host}
+	}
+
+	# The app has no accounts of its own and its UI accepts Dhan broker credentials.
+	# Generate a hash with `caddy hash-password --plaintext 'your-password'` and
+	# uncomment this block before exposing the site to the internet.
+	# basic_auth {
+	# 	you $2a$14$replace_with_the_generated_hash
+	# }
+
+	log {
+		output file /var/log/caddy/stock-analyzer.log
+	}
+}

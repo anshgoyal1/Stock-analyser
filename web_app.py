@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,6 +43,27 @@ STATIC_DIR = ROOT / "static" if (ROOT / "static").is_dir() else ROOT
 # Only these top-level asset files are published over HTTP. Everything else in the
 # project folder (data/stock_cache.db, *.py sources, .cache/, charts/) stays private.
 PUBLIC_ASSETS = frozenset({"index.html", "app.js", "styles.css", "favicon.ico"})
+
+
+def normalize_public_host(value: str) -> str:
+    """Lowercase a Host header value and drop a default :80 / :443 port."""
+    host = (value or "").strip().lower()
+    for suffix in (":443", ":80"):
+        if host.endswith(suffix):
+            return host[: -len(suffix)]
+    return host
+
+
+# Writes normally require a loopback Host. A reverse-proxied deployment opts in to
+# its own public hostname(s) here, comma separated, e.g.
+#   PUBLIC_HOSTS=trade.example.com
+# Nothing else is accepted, so DNS-rebinding protection still holds: a name that is
+# not listed resolves to this box and is then refused.
+ALLOWED_PUBLIC_HOSTS = frozenset(
+    host
+    for host in (normalize_public_host(part) for part in (os.environ.get("PUBLIC_HOSTS") or "").split(","))
+    if host
+)
 
 
 def float_query_param(
@@ -153,10 +175,21 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip().lower()
         return bool(host) and parsed_origin.netloc.lower() == host
 
+    def host_allowed(self) -> bool:
+        """Loopback, or a hostname this deployment explicitly allow-listed."""
+        host = self.headers.get("Host") or ""
+        if not host.strip():
+            return False
+        if self.is_loopback_host(host):
+            return True
+        return normalize_public_host(host) in ALLOWED_PUBLIC_HOSTS
+
     def require_local_write(self) -> bool:
-        """Gate every write on a loopback Host plus a matching Origin."""
-        if not self.is_loopback_host(self.headers.get("Host") or ""):
-            self.send_json({"error": "Requests must target a loopback host."}, 403)
+        """Gate every write on an allowed Host plus a matching Origin."""
+        if not self.host_allowed():
+            self.send_json(
+                {"error": "Requests must target a loopback or an allow-listed host."}, 403
+            )
             return False
         if not self.origin_allowed():
             self.send_json({"error": "Cross-origin requests are not allowed."}, 403)
@@ -454,6 +487,9 @@ def main() -> None:
     threading.Thread(target=sync_nse_master_catalog, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), AnalyzerHandler)
     print(f"Stock analyzer UI running at http://{args.host}:{args.port}", flush=True)
+    if ALLOWED_PUBLIC_HOSTS:
+        allowed = ", ".join(sorted(ALLOWED_PUBLIC_HOSTS))
+        print(f"Writes also accepted for public host(s): {allowed}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,128 @@
+# Deploying on Oracle Cloud Always Free
+
+The analyzer is a stateful Python server: it keeps its price cache, paper trade log
+and Dhan credentials in `data/stock_cache.db` and writes chart PNGs to `charts/`.
+That rules out serverless platforms, whose filesystems are wiped between
+invocations. An Always Free VM runs the app unchanged, with a real disk, for as
+long as the account exists.
+
+Always Free compute (December 2026): 2 Arm OCPUs / 12 GB RAM as one or two
+`VM.Standard.A1.Flex` instances, or two `VM.Standard.E2.1.Micro` x86 instances
+(1/8 OCPU, 1 GB each), plus 200 GB block storage and 10 TB egress a month.
+A card is required for identity verification; the trial credit is not used by
+Always Free resources.
+
+## 1. Create the instance
+
+Console → Compute → Instances → Create instance.
+
+- **Image:** Ubuntu 24.04 (or Canonical Ubuntu 22.04). The Oracle Linux and Ubuntu
+  images both work; the commands below assume Ubuntu.
+- **Shape:** `VM.Standard.A1.Flex`, 2 OCPUs / 12 GB. Arm capacity is often
+  unavailable ("out of host capacity") — retry later or in another availability
+  domain, or fall back to `VM.Standard.E2.1.Micro`. `pandas`, `numpy`,
+  `matplotlib` and `curl_cffi` all publish aarch64 wheels, so the Arm shape needs
+  no building.
+- **Boot volume:** 50 GB is plenty (block storage is capped at 200 GB total).
+- Add your SSH public key. Note the public IP.
+
+## 2. Open the web ports
+
+Two separate firewalls sit in front of the instance and both must allow the
+traffic. First, the VCN's security list: Networking → VCN → Security Lists →
+default → Add Ingress Rules for TCP `80` and `443` from `0.0.0.0/0`.
+
+Then on the box itself. Oracle's Ubuntu images ship an iptables ruleset that
+rejects everything except SSH:
+
+```bash
+sudo apt update && sudo apt install -y iptables-persistent
+sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT
+sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT
+sudo netfilter-persistent save
+```
+
+Leave port `8000` closed: the service binds to `127.0.0.1` and only Caddy reaches it.
+
+## 3. Install the app
+
+```bash
+sudo apt install -y python3-venv python3-pip git
+sudo mkdir -p /opt/stock-analyser
+sudo chown "$USER":"$USER" /opt/stock-analyser
+git clone https://github.com/anshgoyal1/Stock-analyser.git /opt/stock-analyser
+cd /opt/stock-analyser
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+mkdir -p data charts .cache
+```
+
+Smoke test before wiring the service — it should print the listening URL and
+`Ctrl-C` should stop it cleanly:
+
+```bash
+.venv/bin/python web_app.py --host 127.0.0.1 --port 8000
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/   # from a 2nd shell: 200
+```
+
+## 4. Run it as a service
+
+Edit `deploy/systemd/stock-analyzer.service` first: set `PUBLIC_HOSTS` to your real
+hostname, and check `User=` / the paths if you installed somewhere other than
+`/opt/stock-analyser` as `ubuntu`.
+
+```bash
+sudo cp deploy/systemd/stock-analyzer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now stock-analyzer
+systemctl status stock-analyzer --no-pager
+journalctl -u stock-analyzer -n 30 --no-pager     # expect: "Writes also accepted for public host(s): ..."
+```
+
+## 5. TLS with Caddy
+
+Point an A record for your hostname at the instance's public IP first, then:
+
+```bash
+sudo apt install -y caddy
+sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+sudo nano /etc/caddy/Caddyfile          # set the hostname and the ACME email
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+Caddy fetches the certificate on the first request. To put a password in front of
+the app while the site is public, generate a hash and uncomment the `basic_auth`
+block:
+
+```bash
+caddy hash-password --plaintext 'choose-a-password'
+```
+
+## 6. Verify
+
+```bash
+# Page and assets
+curl -sS -o /dev/null -w '%{http_code}\n' https://trade.example.com/            # 200
+# A write from the allow-listed origin (this is what the guard gates)
+curl -sS -X POST -H 'Content-Type: application/json' -H 'Origin: https://trade.example.com' \
+     -d '{}' https://trade.example.com/api/cache/clear
+# A write that must be refused: a Host the allowlist does not name
+curl -sS -X POST -H 'Host: attacker.example.com' -H 'Content-Type: application/json' \
+     -d '{}' https://trade.example.com/api/cache/clear                        # 403
+```
+
+## Operational notes
+
+- **Idle reclamation.** Oracle may stop an Always Free instance whose
+  95th-percentile CPU, network and memory use all stay under 20% over 7 days. It
+  emails first, and stops rather than deletes the instance, so
+  `data/stock_cache.db` survives on the boot volume — start it again from the
+  console. This app is idle most of the day, so budget for that.
+- **Back up the database.** It holds the paper trade log and the Dhan token:
+  `sudo cp /opt/stock-analyser/data/stock_cache.db ~/stock_cache-$(date +%F).db`,
+  and copy it off the box.
+- **No accounts.** The UI accepts Dhan broker credentials, so keep the Caddy
+  `basic_auth` block enabled, or restrict the hostname.
+- **Updating:** `cd /opt/stock-analyser && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart stock-analyzer`.
