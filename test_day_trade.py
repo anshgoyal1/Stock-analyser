@@ -1,0 +1,281 @@
+"""Offline checks for the day-trade engine (synthetic bars, no network)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import shutil
+import tempfile
+import unittest
+
+import pandas as pd
+
+import cache_db
+import day_trade as dts
+
+
+DAY = "2026-12-04"
+
+
+def bar(slot: int, close: float, *, high: float | None = None, low: float | None = None, open_: float | None = None,
+        day: str = DAY) -> dict:
+    minutes = dts.SESSION_START_MIN + slot * dts.BAR_MINUTES
+    open_ = close if open_ is None else open_
+    return {
+        "date": day,
+        "slot": slot,
+        "start": f"{minutes // 60:02d}:{minutes % 60:02d}",
+        "o": open_,
+        "h": max(open_, close) if high is None else high,
+        "l": min(open_, close) if low is None else low,
+        "c": close,
+        "v": 1000.0,
+    }
+
+
+def flat_session(day: str, close: float = 100.0, spread: float = 0.4) -> list[dict]:
+    return [bar(slot, close, high=close + spread, low=close - spread, day=day) for slot in range(dts.SESSION_BARS)]
+
+
+class ParseBarsTest(unittest.TestCase):
+    def test_keeps_only_complete_nse_session_bars(self):
+        index = [
+            dt.datetime(2026, 12, 4, 8, 0),    # pre-open
+            dt.datetime(2026, 12, 4, 9, 15),
+            dt.datetime(2026, 12, 4, 15, 25),
+            dt.datetime(2026, 12, 4, 15, 30),  # after the close
+        ]
+        frame = pd.DataFrame(
+            {"Open": [100, 101, 102, 103], "High": [101, 102, 103, 104],
+             "Low": [99, 100, 101, 102], "Close": [100, 101, 102, 103], "Volume": [1, 1, 1, 1]},
+            index=index,
+        )
+        bars = dts.parse_bars(frame)
+        self.assertEqual([b["slot"] for b in bars], [0, 74])
+
+    def test_drops_bars_without_a_close(self):
+        frame = pd.DataFrame(
+            {"Open": [100.0, 101.0], "High": [101.0, 102.0], "Low": [99.0, 100.0],
+             "Close": [100.0, None], "Volume": [1.0, 1.0]},
+            index=[dt.datetime(2026, 12, 4, 9, 15), dt.datetime(2026, 12, 4, 9, 20)],
+        )
+        self.assertEqual(len(dts.parse_bars(frame)), 1)
+
+
+class OpeningRangeTest(unittest.TestCase):
+    def setUp(self):
+        self.bars = [
+            bar(0, 100.0, high=102.0, low=99.0),
+            bar(1, 100.5, high=101.8, low=99.4),
+            bar(2, 101.0, high=101.5, low=99.9),
+        ] + [bar(slot, 101.2) for slot in range(3, 12)]
+
+    def test_range_from_first_three_bars(self):
+        or_range = dts.opening_range(self.bars)
+        self.assertEqual(or_range["high"], 102.0)
+        self.assertEqual(or_range["low"], 99.0)
+        self.assertEqual(or_range["mid"], 100.5)
+        self.assertEqual(or_range["bars"], 3)
+
+    def test_incomplete_range_is_none(self):
+        self.assertIsNone(dts.opening_range(self.bars[:2]))
+
+    def test_waiting_until_a_close_above_the_high(self):
+        signal = dts.entry_signal(self.bars, dts.opening_range(self.bars))
+        self.assertEqual(signal["state"], "waiting")
+
+    def test_triggers_on_first_close_above_the_high(self):
+        bars = self.bars + [bar(12, 102.6), bar(13, 103.4)]
+        signal = dts.entry_signal(bars, dts.opening_range(bars))
+        self.assertEqual(signal["state"], "triggered")
+        self.assertEqual(signal["price"], 102.6)
+        self.assertEqual(signal["time"], "10:15")
+
+    def test_expires_when_the_session_ends_quietly(self):
+        bars = [bar(slot, 100.0, high=101.0, low=99.0) for slot in range(dts.SESSION_BARS)]
+        self.assertEqual(dts.entry_signal(bars, dts.opening_range(bars))["state"], "expired")
+
+
+class PlanTest(unittest.TestCase):
+    def test_or_mid_stop_and_two_r_target(self):
+        plan = dts.plan_exit(103.0, or_range={"high": 102.0, "low": 99.0, "mid": 100.5}, target_r=2.0)
+        self.assertEqual(plan["stop"], 100.5)
+        self.assertEqual(plan["risk_per_share"], 2.5)
+        self.assertEqual(plan["target"], 108.0)
+        self.assertEqual(plan["rr"], 2.0)
+
+    def test_stop_above_entry_is_rejected(self):
+        with self.assertRaises(dts.DayTradeError):
+            dts.plan_exit(100.0, or_range={"low": 99.0, "mid": 101.0, "high": 104.0})
+
+    def test_atr_and_percent_stops(self):
+        atr_plan = dts.plan_exit(100.0, stop_rule="atr", stop_param=2, atr_value=1.5)
+        self.assertEqual(atr_plan["stop"], 97.0)
+        pct_plan = dts.plan_exit(100.0, stop_rule="pct", stop_param=1.0)
+        self.assertEqual(pct_plan["stop"], 99.0)
+
+
+class SizingTest(unittest.TestCase):
+    plan = {"entry": 100.0, "stop": 99.0, "risk_per_share": 1.0, "target": 102.0, "rr": 2.0}
+
+    def test_risk_cap_binds(self):
+        sizing = dts.size_position(self.plan, budget=100_000, max_loss=500)
+        self.assertEqual(sizing["shares"], 500)
+        self.assertEqual(sizing["loss_at_stop"], 500.0)
+        self.assertEqual(sizing["binding"], "max loss")
+
+    def test_budget_binds_when_it_is_the_smaller_number(self):
+        sizing = dts.size_position(self.plan, budget=10_000, max_loss=500)
+        self.assertEqual(sizing["shares"], 100)
+        self.assertEqual(sizing["binding"], "budget")
+
+    def test_too_small_for_one_share(self):
+        sizing = dts.size_position(self.plan, budget=50, max_loss=500)
+        self.assertEqual(sizing["shares"], 0)
+        self.assertTrue(sizing["notes"])
+
+
+class RiskTest(unittest.TestCase):
+    plan = {"entry": 100.0, "stop": 99.0, "risk_per_share": 1.0, "target": 103.0, "rr": 3.0}
+    sizing = {"shares": 100, "capital": 10_000.0, "loss_at_stop": 100.0}
+
+    def test_pass_when_every_limit_holds(self):
+        result = dts.risk_check(self.plan, self.sizing, max_loss=200, entry_time="10:15")
+        self.assertEqual(result["verdict"], "PASS")
+
+    def test_block_when_the_stop_loss_breaks_the_limit(self):
+        result = dts.risk_check(self.plan, self.sizing, max_loss=50, entry_time="10:15")
+        self.assertEqual(result["verdict"], "BLOCK")
+        self.assertIn("max loss", result["reason"])
+
+    def test_block_outside_the_entry_window(self):
+        result = dts.risk_check(self.plan, self.sizing, max_loss=200, entry_time="15:20")
+        self.assertEqual(result["verdict"], "BLOCK")
+
+    def test_block_without_a_plan(self):
+        self.assertEqual(dts.risk_check(None, None)["verdict"], "BLOCK")
+
+    def test_block_when_the_daily_loss_limit_is_hit(self):
+        result = dts.risk_check(
+            self.plan, self.sizing, max_loss=200, daily_loss_limit=100, pnl_today=-100.0, entry_time="10:15"
+        )
+        self.assertEqual(result["verdict"], "BLOCK")
+        self.assertIn("daily loss", result["reason"])
+
+    def test_block_when_trades_per_day_is_reached(self):
+        result = dts.risk_check(
+            self.plan, self.sizing, max_loss=200, max_trades_per_day=2, trades_today=2, entry_time="10:15"
+        )
+        self.assertEqual(result["verdict"], "BLOCK")
+        self.assertIn("trades per day", result["reason"])
+
+    def test_limits_are_reported_back(self):
+        result = dts.risk_check(self.plan, self.sizing, max_loss=200, trades_today=1, pnl_today=-50.0)
+        self.assertEqual(result["limits"]["trades_today"], 1)
+        self.assertEqual(result["limits"]["pnl_today"], -50.0)
+
+
+class PaperLogTest(unittest.TestCase):
+    """The log the daily-loss and trades-per-day checks read from."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sa-paper-")
+        self.previous = os.environ.get("STOCK_ANALYZER_CACHE_DB")
+        os.environ["STOCK_ANALYZER_CACHE_DB"] = os.path.join(self.tmp, "paper.db")
+
+    def tearDown(self):
+        if self.previous is None:
+            os.environ.pop("STOCK_ANALYZER_CACHE_DB", None)
+        else:
+            os.environ["STOCK_ANALYZER_CACHE_DB"] = self.previous
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_open_trade_shows_up_in_todays_stats(self):
+        trade = cache_db.record_paper_trade("TCS.NS", 10, 100.0, 98.0, 104.0)
+        self.assertEqual(trade["status"], "open")
+        stats = cache_db.paper_trade_stats()
+        self.assertEqual(stats["trades_today"], 1)
+        self.assertEqual(stats["open_trades"], 1)
+        self.assertEqual(stats["open_capital"], 1000.0)
+        self.assertEqual(stats["realized_pnl_today"], 0.0)
+
+    def test_closing_books_the_pnl_for_today(self):
+        trade = cache_db.record_paper_trade("TCS.NS", 10, 100.0, 98.0, 104.0)
+        closed = cache_db.close_paper_trade(trade["id"], 103.0)
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(closed["pnl"], 30.0)
+        stats = cache_db.paper_trade_stats()
+        self.assertEqual(stats["realized_pnl_today"], 30.0)
+        self.assertEqual(stats["open_trades"], 0)
+
+    def test_losses_are_negative(self):
+        trade = cache_db.record_paper_trade("TCS.NS", 10, 100.0, 98.0)
+        closed = cache_db.close_paper_trade(trade["id"], 98.0)
+        self.assertEqual(closed["pnl"], -20.0)
+        self.assertEqual(cache_db.paper_trade_stats()["realized_pnl_today"], -20.0)
+
+    def test_log_rejects_impossible_trades(self):
+        with self.assertRaises(ValueError):
+            cache_db.record_paper_trade("TCS.NS", 10, 100.0, 101.0)  # stop above entry
+        with self.assertRaises(ValueError):
+            cache_db.record_paper_trade("TCS.NS", 0, 100.0, 99.0)
+        with self.assertRaises(ValueError):
+            cache_db.record_paper_trade("", 10, 100.0, 99.0)
+
+    def test_a_trade_cannot_be_closed_twice(self):
+        trade = cache_db.record_paper_trade("TCS.NS", 5, 100.0, 99.0)
+        cache_db.close_paper_trade(trade["id"], 98.0)
+        with self.assertRaises(ValueError):
+            cache_db.close_paper_trade(trade["id"], 105.0)
+
+
+class TimeMachineTest(unittest.TestCase):
+    def test_replays_are_deterministic_and_complete(self):
+        pool = [
+            {b["slot"]: b for b in flat_session(f"2026-11-{day:02d}", close=100 + day * 0.1)}
+            for day in range(2, 12)
+        ]
+        first = dts.simulate(pool, 100.0, 99.0, 101.0, entry_slot=3, replays=500, seed=19)
+        second = dts.simulate(pool, 100.0, 99.0, 101.0, entry_slot=3, replays=500, seed=19)
+        self.assertEqual(first["replays"], 500)
+        self.assertAlmostEqual(
+            first["target_first_pct"] + first["stop_first_pct"] + first["open_at_close_pct"], 100.0, places=1
+        )
+        self.assertEqual(first["target_first_pct"], second["target_first_pct"])
+
+    def test_empty_pool_is_an_error(self):
+        with self.assertRaises(dts.DayTradeError):
+            dts.simulate([], 100.0, 99.0, 101.0, entry_slot=3)
+
+    def test_history_replay_counts_earlier_setups(self):
+        sessions = {}
+        for day in ("2026-11-27", "2026-11-28"):
+            bars = [bar(slot, 100.0, high=100.4, low=99.6, day=day) for slot in range(dts.SESSION_BARS)]
+            bars[0] = bar(0, 100.0, high=102.0, low=99.0, day=day)
+            bars[3] = bar(3, 103.0, high=103.2, low=102.8, day=day)
+            for slot in range(4, dts.SESSION_BARS):
+                price = 104.0 + (slot - 4) * 0.3
+                bars[slot] = bar(slot, price, high=price + 0.2, low=price - 0.2, day=day)
+            sessions[day] = {b["slot"]: b for b in bars}
+        result = dts.history_replay(sessions, {"target_r": 2.0})
+        self.assertEqual(result["fired"], 2)
+        self.assertEqual(result["target_first"], 2)
+
+
+class DailySetupsTest(unittest.TestCase):
+    def test_breakout_of_the_twenty_day_range(self):
+        closes = [100 + i * 0.1 for i in range(20)] + [105.0]
+        setups = [s["setup"] for s in dts.daily_setups(closes)]
+        self.assertIn("breakout_20d", setups)
+
+    def test_oversold_rsi(self):
+        closes = [200 - i * 2.0 for i in range(25)]
+        setups = [s["setup"] for s in dts.daily_setups(closes)]
+        self.assertIn("oversold", setups)
+
+    def test_short_history_has_no_setups(self):
+        self.assertEqual(dts.daily_setups([100.0] * 10), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

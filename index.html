@@ -3,20 +3,19 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Stock Analyzer · Dhan-Style NSE/BSE Terminal</title>
-    <link rel="stylesheet" href="styles.css?v=20261130-dhan" />
+    <title>Stock Analyzer · Dhan-Style NSE/BSE Platform</title>
+    <link rel="stylesheet" href="styles.css?v=20261205-chart" />
   </head>
   <body>
     <main class="shell">
       <header class="topbar">
         <div class="brand">
           <div class="brand-meta">
-            <span class="eyebrow">NSE · BSE Terminal</span>
-            <div class="cache-pill" id="cache-pill" title="Local SQLite cache status">
+            <span class="eyebrow">NSE · BSE Platform</span>
+            <button id="cache-pill" class="cache-pill-btn" type="button" title="Open Cache &amp; History tab">
               <span class="cache-dot"></span>
               <span id="cache-stats-text">SQLite Cache Ready</span>
-              <button id="clear-cache-btn" class="pill-action" type="button" title="Clear local SQLite cache">Clear</button>
-            </div>
+            </button>
             <button id="theme-toggle" class="theme-toggle" type="button" title="Toggle Light/Dark theme (Shortcut: T)">
               <span id="theme-icon">☀</span>
               <span id="theme-label">Light</span>
@@ -24,7 +23,7 @@
           </div>
           <h1>Indian Stock Analyzer</h1>
           <p class="subtitle">
-            Speed-first NSE/BSE technicals, demand &amp; supply zones, fundamentals, and SQLite-backed market caching.
+            Modular NSE/BSE research terminal with Trade-on-Chart, multi-asset fuzzy search, and SQLite caching.
           </p>
         </div>
 
@@ -39,7 +38,7 @@
                 aria-autocomplete="list"
                 aria-controls="search-dropdown"
                 aria-expanded="false"
-                placeholder="Fuzzy search symbol or company (e.g. relince, tatamtr, airtel)"
+                placeholder="Fuzzy search symbol, company, or brand (Press /)"
                 autocomplete="off"
               />
               <kbd class="kbd-hint">/</kbd>
@@ -59,6 +58,7 @@
             <span><kbd>/</kbd> Search</span>
             <span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Timeframe</span>
             <span><kbd>W</kbd> Watchlist</span>
+            <span><kbd>F</kbd> Full screen</span>
             <span><kbd>R</kbd> Live Refresh</span>
             <span><kbd>T</kbd> Theme</span>
           </div>
@@ -85,35 +85,56 @@
         </div>
       </section>
 
+      <!-- Platform Primary Navigation Tabs -->
+      <nav class="platform-nav" role="tablist" aria-label="Platform sections">
+        <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="terminal">
+          <span class="nav-icon" aria-hidden="true">▤</span>
+          <span>Terminal &amp; Chart</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="watchlist">
+          <span class="nav-icon" aria-hidden="true">★</span>
+          <span>Watchlist &amp; Scanner</span>
+          <span id="saved-watch-count" class="nav-count mono hidden">0</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="technicals">
+          <span class="nav-icon" aria-hidden="true">⌖</span>
+          <span>Technicals &amp; Zones</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="fundamentals">
+          <span class="nav-icon" aria-hidden="true">◈</span>
+          <span>Fundamentals</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="news">
+          <span class="nav-icon" aria-hidden="true">☰</span>
+          <span>News &amp; Notes</span>
+          <span id="news-count-badge" class="nav-count mono hidden">0</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="daytrade">
+          <span class="nav-icon" aria-hidden="true">⌁</span>
+          <span>Day Trade</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="system">
+          <span class="nav-icon" aria-hidden="true">⚙</span>
+          <span>Cache &amp; History</span>
+        </button>
+      </nav>
+
       <section id="status-bar" class="status">
         <span id="status-badge" class="source-badge hidden"></span>
         <span id="status-text">Enter an Indian stock name or symbol to begin.</span>
       </section>
 
-      <section class="watchlist-panel collapsed" id="watchlist-panel">
-        <div class="panel-head">
-          <div>
-            <div class="head-title-row">
-              <h3>Potential Watchlist</h3>
-              <span id="watchlist-cache-badge" class="source-badge hidden"></span>
-            </div>
-            <p id="watchlist-status">Ranked short-term momentum &amp; long-term quality setups across NSE universe</p>
-          </div>
-          <div class="watchlist-actions">
-            <button id="toggle-watchlist" class="secondary-button" type="button">Open Watchlist</button>
-            <button id="refresh-watchlist" class="secondary-button" type="button">↻ Refresh Live</button>
-          </div>
+      <!-- Compact Active Stock Ribbon (visible on non-Terminal stock analysis tabs) -->
+      <section id="stock-ribbon" class="stock-ribbon hidden" aria-label="Active stock summary">
+        <div class="ribbon-left">
+          <span id="ribbon-exchange" class="exchange-badge">NSE</span>
+          <strong id="ribbon-symbol" class="mono"></strong>
+          <span id="ribbon-company" class="ribbon-company"></span>
         </div>
-        <div class="watchlist-content">
-          <div class="watchlist-controls">
-            <div class="segmented-tabs watchlist-tabs" aria-label="Watchlist ranking">
-              <button class="watchlist-tab active" type="button" data-watchlist="short_term">Short Term</button>
-              <button class="watchlist-tab" type="button" data-watchlist="long_term">Long Term</button>
-              <button class="watchlist-tab" type="button" data-watchlist="balanced">Balanced</button>
-            </div>
-            <p class="watchlist-hint">Click any card to load Trade-on-Chart &amp; analysis</p>
-          </div>
-          <div id="watchlist-grid" class="watchlist-grid"></div>
+        <div class="ribbon-right">
+          <span id="ribbon-price" class="ribbon-price mono"></span>
+          <span id="ribbon-change" class="day-change mono"></span>
+          <span id="ribbon-action" class="ribbon-action"></span>
         </div>
       </section>
 
@@ -131,158 +152,226 @@
         <div class="skel-box chart-skel"></div>
       </section>
 
-      <section id="result" class="result hidden">
-        <div class="summary">
-          <div class="identity">
-            <div class="identity-top">
-              <div class="symbol-row">
-                <span id="exchange-badge" class="exchange-badge">NSE</span>
-                <p id="symbol" class="symbol mono"></p>
+      <!-- TAB 1: TERMINAL & CHART -->
+      <section class="tab-view active" id="view-terminal" data-view="terminal" role="tabpanel">
+        <div id="result" class="result hidden">
+          <div class="summary">
+            <div class="identity">
+              <div class="identity-top">
+                <div class="symbol-row">
+                  <span id="exchange-badge" class="exchange-badge">NSE</span>
+                  <p id="symbol" class="symbol mono"></p>
+                  <button id="hero-pin-btn" class="hero-pin-btn" type="button" title="Save to Watchlist">+ Watchlist</button>
+                </div>
+                <div id="return-pills" class="return-pills"></div>
               </div>
-              <div id="return-pills" class="return-pills"></div>
+              <h2 id="company"></h2>
+              <div class="price-row">
+                <p id="price" class="price mono"></p>
+                <span id="day-change" class="day-change mono"></span>
+              </div>
+              <div id="range-52w" class="range-52w hidden">
+                <div class="range-labels">
+                  <span>52W Low <strong id="range-low" class="mono"></strong></span>
+                  <span id="range-pos-label" class="range-mid-label mono">52W Position</span>
+                  <span>52W High <strong id="range-high" class="mono"></strong></span>
+                </div>
+                <div class="range-track">
+                  <div id="range-fill" class="range-fill"></div>
+                  <div id="range-marker" class="range-marker"></div>
+                </div>
+              </div>
             </div>
-            <h2 id="company"></h2>
-            <div class="price-row">
-              <p id="price" class="price mono"></p>
-              <span id="day-change" class="day-change mono"></span>
-            </div>
-            <div id="range-52w" class="range-52w hidden">
-              <div class="range-labels">
-                <span>52W Low <strong id="range-low" class="mono"></strong></span>
-                <span id="range-pos-label" class="range-mid-label mono">52W Position</span>
-                <span>52W High <strong id="range-high" class="mono"></strong></span>
+
+            <div id="action-card" class="action-card">
+              <div class="action-header">
+                <div>
+                  <p class="label">Model Signal</p>
+                  <strong id="action"></strong>
+                </div>
+                <span id="confidence" class="confidence-pill"></span>
               </div>
-              <div class="range-track">
-                <div id="range-fill" class="range-fill"></div>
-                <div id="range-marker" class="range-marker"></div>
-              </div>
+              <div id="score-bars" class="score-bars"></div>
             </div>
           </div>
 
-          <div id="action-card" class="action-card">
-            <div class="action-header">
-              <div>
-                <p class="label">Model Signal</p>
-                <strong id="action"></strong>
+          <section class="levels">
+            <div class="level-card">
+              <div class="level-top">
+                <span>Entry Buy Range</span>
+                <em id="buy-delta" class="level-delta mono"></em>
               </div>
-              <span id="confidence" class="confidence-pill"></span>
+              <strong id="buy-range" class="mono"></strong>
             </div>
-            <div id="score-bars" class="score-bars"></div>
-          </div>
+            <div class="level-card">
+              <div class="level-top">
+                <span>Hold Target (3–6M)</span>
+                <em id="hold-delta" class="level-delta mono"></em>
+              </div>
+              <strong id="hold-target" class="mono"></strong>
+            </div>
+            <div class="level-card">
+              <div class="level-top">
+                <span>Take Profit (TP1 / TP2)</span>
+                <em id="tp-delta" class="level-delta mono"></em>
+              </div>
+              <strong id="take-profit" class="mono"></strong>
+            </div>
+            <div class="level-card">
+              <div class="level-top">
+                <span>Stop Loss &amp; Risk</span>
+                <em id="sl-delta" class="level-delta mono"></em>
+              </div>
+              <strong id="stop-loss" class="mono"></strong>
+            </div>
+          </section>
+
+          <section class="terminal-split">
+            <article class="panel chart-panel">
+              <div class="panel-head chart-head">
+                <div>
+                  <h3>Trade-on-Chart · Volume &amp; RSI</h3>
+                  <p id="chart-subtitle">Daily candles with zones and trendline</p>
+                </div>
+                <div class="chart-controls">
+                  <div class="layer-toggles" aria-label="Chart overlays">
+                    <button class="layer-btn active" type="button" data-layer="sma">SMA</button>
+                    <button class="layer-btn active" type="button" data-layer="zones">Zones</button>
+                    <button class="layer-btn active" type="button" data-layer="trend">Trend</button>
+                    <button class="layer-btn active" type="button" data-layer="targets">Levels</button>
+                  </div>
+                  <div class="segmented-tabs timeframe-tabs" aria-label="Chart timeframe">
+                    <button class="timeframe-tab active" type="button" data-timeframe="daily">Daily</button>
+                    <button class="timeframe-tab" type="button" data-timeframe="weekly">Weekly</button>
+                    <button class="timeframe-tab" type="button" data-timeframe="monthly">Monthly</button>
+                  </div>
+                  <button id="chart-fullscreen-btn" class="chart-fs-btn" type="button" aria-pressed="false" title="Full screen (F)">⤢ Full screen</button>
+                </div>
+              </div>
+              <div id="ohlc-strip" class="ohlc-strip"></div>
+              <div id="price-chart" class="chart"></div>
+              <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+              <div class="legend-row">
+                <span><i class="legend up"></i>Bull</span>
+                <span><i class="legend down"></i>Bear</span>
+                <span><i class="legend sma20"></i>SMA20</span>
+                <span><i class="legend sma50"></i>SMA50</span>
+                <span><i class="legend sma200"></i>SMA200</span>
+                <span><i class="legend demand"></i>Demand</span>
+                <span><i class="legend supply"></i>Supply</span>
+                <span><i class="legend trend"></i>Trendline</span>
+              </div>
+            </article>
+
+            <aside class="terminal-side">
+              <article class="panel ticket-panel">
+                <div class="panel-head">
+                  <div>
+                    <h3>Position Planner</h3>
+                    <p>Simulated order sizing &amp; R:R preview</p>
+                  </div>
+                  <span class="guardrail-badge">Plan Only</span>
+                </div>
+                <div class="ticket-tabs" id="product-tabs" aria-label="Product type">
+                  <button type="button" class="ticket-tab active" data-product="CNC">Investing · CNC</button>
+                  <button type="button" class="ticket-tab" data-product="MTF">Margin · MTF</button>
+                  <button type="button" class="ticket-tab" data-product="MIS">Intraday</button>
+                </div>
+                <div class="ticket-varieties" id="variety-tabs" aria-label="Order variety">
+                  <button type="button" class="variety-btn active" data-variety="Limit">Limit</button>
+                  <button type="button" class="variety-btn" data-variety="Market">Market</button>
+                  <button type="button" class="variety-btn" data-variety="SL">SL</button>
+                  <button type="button" class="variety-btn" data-variety="Super Order">Super / OCO</button>
+                </div>
+                <div class="ticket-fields">
+                  <label class="ticket-field">
+                    <span>Qty (Shares)</span>
+                    <input id="ticket-qty" class="mono" type="number" min="1" step="1" value="1" />
+                  </label>
+                  <label class="ticket-field">
+                    <span>Entry Price</span>
+                    <input id="ticket-entry" class="mono" type="number" step="0.05" />
+                  </label>
+                  <label class="ticket-field">
+                    <span>Target (TP1)</span>
+                    <input id="ticket-tp" class="mono" type="number" step="0.05" />
+                  </label>
+                  <label class="ticket-field">
+                    <span>Stop Loss</span>
+                    <input id="ticket-sl" class="mono" type="number" step="0.05" />
+                  </label>
+                </div>
+                <div id="ticket-summary" class="ticket-summary"></div>
+              </article>
+
+              <article class="panel quick-zone-card">
+                <div class="panel-head">
+                  <div>
+                    <h3>Nearest Key Levels</h3>
+                    <p>Active demand &amp; supply proximity</p>
+                  </div>
+                  <button type="button" class="link-btn" data-jump-tab="technicals">Full Zones →</button>
+                </div>
+                <div id="terminal-levels-mini" class="metric-grid"></div>
+              </article>
+            </aside>
+          </section>
         </div>
+      </section>
 
-        <section class="levels">
-          <div class="level-card">
-            <div class="level-top">
-              <span>Entry Buy Range</span>
-              <em id="buy-delta" class="level-delta mono"></em>
-            </div>
-            <strong id="buy-range" class="mono"></strong>
-          </div>
-          <div class="level-card">
-            <div class="level-top">
-              <span>Hold Target (3–6M)</span>
-              <em id="hold-delta" class="level-delta mono"></em>
-            </div>
-            <strong id="hold-target" class="mono"></strong>
-          </div>
-          <div class="level-card">
-            <div class="level-top">
-              <span>Take Profit (TP1 / TP2)</span>
-              <em id="tp-delta" class="level-delta mono"></em>
-            </div>
-            <strong id="take-profit" class="mono"></strong>
-          </div>
-          <div class="level-card">
-            <div class="level-top">
-              <span>Stop Loss &amp; Risk</span>
-              <em id="sl-delta" class="level-delta mono"></em>
-            </div>
-            <strong id="stop-loss" class="mono"></strong>
-          </div>
-        </section>
-
-        <section class="grid">
-          <article class="panel chart-panel">
-            <div class="panel-head chart-head">
-              <div>
-                <h3>Trade-on-Chart · Volume &amp; RSI</h3>
-                <p id="chart-subtitle">Daily candles with zones and trendline</p>
-              </div>
-              <div class="chart-controls">
-                <div class="layer-toggles" aria-label="Chart overlays">
-                  <button class="layer-btn active" type="button" data-layer="sma">SMA</button>
-                  <button class="layer-btn active" type="button" data-layer="zones">Zones</button>
-                  <button class="layer-btn active" type="button" data-layer="trend">Trend</button>
-                  <button class="layer-btn active" type="button" data-layer="targets">Levels</button>
-                </div>
-                <div class="segmented-tabs timeframe-tabs" aria-label="Chart timeframe">
-                  <button class="timeframe-tab active" type="button" data-timeframe="daily">Daily</button>
-                  <button class="timeframe-tab" type="button" data-timeframe="weekly">Weekly</button>
-                  <button class="timeframe-tab" type="button" data-timeframe="monthly">Monthly</button>
-                </div>
-              </div>
-            </div>
-            <div id="ohlc-strip" class="ohlc-strip"></div>
-            <div id="price-chart" class="chart"></div>
-            <div id="chart-tooltip" class="chart-tooltip hidden"></div>
-            <div class="legend-row">
-              <span><i class="legend up"></i>Bull</span>
-              <span><i class="legend down"></i>Bear</span>
-              <span><i class="legend sma20"></i>SMA20</span>
-              <span><i class="legend sma50"></i>SMA50</span>
-              <span><i class="legend sma200"></i>SMA200</span>
-              <span><i class="legend demand"></i>Demand</span>
-              <span><i class="legend supply"></i>Supply</span>
-              <span><i class="legend trend"></i>Trendline</span>
-            </div>
-          </article>
-
-          <article class="panel ticket-panel">
+      <!-- TAB 2: WATCHLIST & SCANNER -->
+      <section class="tab-view hidden" id="view-watchlist" data-view="watchlist" role="tabpanel">
+        <div class="workspace-stack">
+          <article class="panel">
             <div class="panel-head">
               <div>
-                <h3>Position Planner</h3>
-                <p>Simulated order sizing &amp; R:R preview</p>
+                <h3>Saved Watchlist</h3>
+                <p>Instruments pinned from search or Terminal (stored in SQLite)</p>
               </div>
-              <span class="guardrail-badge">Plan Only</span>
+              <span id="saved-watchlist-meta" class="confidence-pill mono">0 saved</span>
             </div>
-            <div class="ticket-tabs" id="product-tabs" aria-label="Product type">
-              <button type="button" class="ticket-tab active" data-product="CNC">Investing · CNC</button>
-              <button type="button" class="ticket-tab" data-product="MTF">Margin · MTF</button>
-              <button type="button" class="ticket-tab" data-product="MIS">Intraday</button>
-            </div>
-            <div class="ticket-varieties" id="variety-tabs" aria-label="Order variety">
-              <button type="button" class="variety-btn active" data-variety="Limit">Limit</button>
-              <button type="button" class="variety-btn" data-variety="Market">Market</button>
-              <button type="button" class="variety-btn" data-variety="SL">SL</button>
-              <button type="button" class="variety-btn" data-variety="Super Order">Super / OCO</button>
-            </div>
-            <div class="ticket-fields">
-              <label class="ticket-field">
-                <span>Qty (Shares)</span>
-                <input id="ticket-qty" class="mono" type="number" min="1" step="1" value="1" />
-              </label>
-              <label class="ticket-field">
-                <span>Entry Price</span>
-                <input id="ticket-entry" class="mono" type="number" step="0.05" />
-              </label>
-              <label class="ticket-field">
-                <span>Target (TP1)</span>
-                <input id="ticket-tp" class="mono" type="number" step="0.05" />
-              </label>
-              <label class="ticket-field">
-                <span>Stop Loss</span>
-                <input id="ticket-sl" class="mono" type="number" step="0.05" />
-              </label>
-            </div>
-            <div id="ticket-summary" class="ticket-summary"></div>
+            <div id="saved-watchlist-grid" class="saved-grid"></div>
           </article>
 
+          <article class="panel" id="watchlist-panel">
+            <div class="panel-head">
+              <div>
+                <div class="head-title-row">
+                  <h3>Potential Watchlist Scanner</h3>
+                  <span id="watchlist-cache-badge" class="source-badge hidden"></span>
+                </div>
+                <p id="watchlist-status">Ranked short-term momentum &amp; long-term quality setups across NSE universe</p>
+              </div>
+              <div class="watchlist-actions">
+                <button id="refresh-watchlist" class="secondary-button" type="button">↻ Refresh Live</button>
+              </div>
+            </div>
+            <div class="watchlist-controls">
+              <div class="segmented-tabs watchlist-tabs" aria-label="Watchlist ranking">
+                <button class="watchlist-tab active" type="button" data-watchlist="short_term">Short Term</button>
+                <button class="watchlist-tab" type="button" data-watchlist="long_term">Long Term</button>
+                <button class="watchlist-tab" type="button" data-watchlist="balanced">Balanced</button>
+              </div>
+              <p class="watchlist-hint">Click any setup card to open it in Terminal</p>
+            </div>
+            <div id="watchlist-grid" class="watchlist-grid"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 3: TECHNICALS & ZONES -->
+      <section class="tab-view hidden" id="view-technicals" data-view="technicals" role="tabpanel">
+        <div class="workspace-grid-2">
           <article class="panel zone-panel">
             <div class="panel-head">
               <div>
-                <h3>Demand &amp; Supply</h3>
+                <h3>Demand &amp; Supply Zones</h3>
                 <p id="zone-subtitle">Daily zone map</p>
+              </div>
+              <div class="segmented-tabs timeframe-tabs" aria-label="Zone timeframe">
+                <button class="timeframe-tab active" type="button" data-timeframe="daily">Daily</button>
+                <button class="timeframe-tab" type="button" data-timeframe="weekly">Weekly</button>
+                <button class="timeframe-tab" type="button" data-timeframe="monthly">Monthly</button>
               </div>
             </div>
             <div id="zone-grid" class="zone-grid"></div>
@@ -292,17 +381,32 @@
             <div class="panel-head">
               <div>
                 <h3>Technical Snapshot</h3>
-                <p>Trend, momentum &amp; key levels</p>
+                <p>Moving averages, oscillators &amp; volume</p>
               </div>
             </div>
             <div id="technical-grid" class="metric-grid"></div>
           </article>
 
+          <article class="panel wide">
+            <div class="panel-head">
+              <div>
+                <h3>Technical Scoring Notes</h3>
+                <p>Signal drivers for the current model rating</p>
+              </div>
+            </div>
+            <div id="tech-notes-box" class="notes single-col"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 4: FUNDAMENTALS & MOVEMENT -->
+      <section class="tab-view hidden" id="view-fundamentals" data-view="fundamentals" role="tabpanel">
+        <div class="workspace-grid-2">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h3>Fundamentals</h3>
-                <p>Valuation, quality &amp; growth</p>
+                <h3>Fundamentals &amp; Valuation</h3>
+                <p>Multiples, profitability, leverage &amp; growth</p>
               </div>
             </div>
             <div id="fundamental-grid" class="metric-grid"></div>
@@ -311,8 +415,8 @@
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h3>Past Movement</h3>
-                <p>Returns, volatility &amp; drawdown</p>
+                <h3>Past Movement &amp; Risk</h3>
+                <p>Multi-horizon returns, volatility &amp; drawdowns</p>
               </div>
             </div>
             <div id="movement-grid" class="metric-grid"></div>
@@ -321,28 +425,175 @@
           <article class="panel wide">
             <div class="panel-head">
               <div>
-                <h3>Decision Notes</h3>
-                <p>Rule-based scoring breakdown</p>
+                <h3>Fundamental Scoring Notes</h3>
+                <p>Quality and valuation factors</p>
+              </div>
+            </div>
+            <div id="fund-notes-box" class="notes single-col"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 5: NEWS & THESIS -->
+      <section class="tab-view hidden" id="view-news" data-view="news" role="tabpanel">
+        <div class="workspace-stack">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Latest News</h3>
+                <p>Yahoo Finance headlines for the active instrument</p>
+              </div>
+            </div>
+            <div id="news" class="news"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Complete Decision Notes</h3>
+                <p>Combined fundamental + technical scoring transparency</p>
               </div>
             </div>
             <div id="notes" class="notes"></div>
           </article>
 
-          <article class="panel wide">
+          <section id="warnings" class="warnings hidden"></section>
+        </div>
+      </section>
+
+      <!-- TAB: DAY TRADE (pre-trade stack: setups -> entry -> stop/target -> odds -> size -> risk) -->
+      <section class="tab-view hidden" id="view-daytrade" data-view="daytrade" role="tabpanel">
+        <div class="workspace-stack">
+          <article class="panel">
             <div class="panel-head">
               <div>
-                <h3>Latest News</h3>
-                <p>Yahoo Finance headlines</p>
+                <h3>Opening-Range Scanner</h3>
+                <p id="dt-scan-status">Daily setups across the desk universe (closes only, served from cache)</p>
+              </div>
+              <div class="watchlist-actions">
+                <button id="dt-scan-btn" class="secondary-button" type="button">↻ Scan Desk Universe</button>
               </div>
             </div>
-            <div id="news" class="news"></div>
+            <div id="dt-scan-grid" class="watchlist-grid"></div>
           </article>
-        </section>
 
-        <section id="warnings" class="warnings hidden"></section>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Pre-Trade Plan</h3>
+                <p id="dt-plan-status">Entry trigger, stop, target, odds and size for one symbol</p>
+              </div>
+              <span class="guardrail-badge">Plan Only · No Orders</span>
+            </div>
+            <div class="dt-controls">
+              <label class="ticket-field">
+                <span>Symbol</span>
+                <input id="dt-symbol" class="mono" type="text" value="TCS" autocomplete="off" />
+              </label>
+              <label class="ticket-field">
+                <span>Budget (₹)</span>
+                <input id="dt-budget" class="mono" type="number" min="1" step="1000" value="100000" />
+              </label>
+              <label class="ticket-field">
+                <span>Max loss (₹)</span>
+                <input id="dt-maxloss" class="mono" type="number" min="1" step="100" value="1000" />
+              </label>
+              <label class="ticket-field">
+                <span>Stop</span>
+                <select id="dt-stop">
+                  <option value="or_mid" selected>OR midpoint</option>
+                  <option value="or_low">OR low</option>
+                  <option value="or_high">OR high</option>
+                </select>
+              </label>
+              <label class="ticket-field">
+                <span>Target</span>
+                <select id="dt-target">
+                  <option value="1">1R</option>
+                  <option value="1.5">1.5R</option>
+                  <option value="2" selected>2R</option>
+                  <option value="3">3R</option>
+                </select>
+              </label>
+              <button id="dt-plan-btn" class="btn-primary" type="button">Build Plan</button>
+            </div>
+            <div id="dt-plan-grid" class="levels compact-levels"></div>
+            <div id="dt-odds" class="dt-odds"></div>
+            <div id="dt-size" class="metric-grid"></div>
+            <div id="dt-risk" class="notes single-col"></div>
+            <div id="dt-notes" class="notes single-col"></div>
+            <div class="panel-head dt-paper-head">
+              <div>
+                <h3>Paper Trade Log</h3>
+                <p id="dt-paper-status">Trades logged here feed the daily-loss and trades-per-day limits</p>
+              </div>
+              <div class="watchlist-actions">
+                <button id="dt-paper-log-btn" class="secondary-button" type="button" disabled>＋ Log this plan</button>
+              </div>
+            </div>
+            <div id="dt-paper-table" class="cache-table-wrap"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 6: CACHE & HISTORY -->
+      <section class="tab-view hidden" id="view-system" data-view="system" role="tabpanel">
+        <div class="workspace-stack">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>SQLite Local Cache</h3>
+                <p id="db-path-label">Local cache telemetry &amp; namespace storage</p>
+              </div>
+              <div class="watchlist-actions">
+                <button id="refresh-stats-btn" class="secondary-button" type="button">↻ Refresh Stats</button>
+                <button id="clear-cache-btn" class="danger-button" type="button">Clear All Cache</button>
+              </div>
+            </div>
+            <div id="cache-overview-grid" class="levels compact-levels"></div>
+            <div id="cache-namespaces-table" class="cache-table-wrap"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>DhanHQ API v2 Integration</h3>
+                <p id="dhan-status-text">Public master scrip CSV active (no auth); optional Client ID + Access Token enables DhanHQ v2 Data APIs.</p>
+              </div>
+              <div class="watchlist-actions">
+                <span id="dhan-mode-badge" class="source-badge cached">Public Scrip Master</span>
+                <button id="dhan-sync-btn" class="secondary-button" type="button">↻ Sync Dhan Master CSV</button>
+              </div>
+            </div>
+            <form id="dhan-config-form" class="dhan-form">
+              <label class="ticket-field">
+                <span>Dhan Client ID (Optional)</span>
+                <input id="dhan-client-id" class="mono" type="text" placeholder="e.g. 1100..." autocomplete="off" />
+              </label>
+              <label class="ticket-field">
+                <span>Dhan Access Token (Optional)</span>
+                <input id="dhan-access-token" class="mono" type="password" placeholder="Paste 24h JWT token from web.dhan.co" autocomplete="off" />
+              </label>
+              <div class="dhan-form-actions">
+                <button type="submit" class="btn-primary">Save Credentials</button>
+                <button id="dhan-clear-btn" type="button" class="danger-button">Clear</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Recent Searches History</h3>
+                <p>Last analyzed stocks stored in SQLite (click any row to open in Terminal)</p>
+              </div>
+            </div>
+            <div id="recent-history-table" class="cache-table-wrap"></div>
+          </article>
+        </div>
       </section>
     </main>
 
-    <script src="app.js?v=20261130-dhan" defer></script>
+    <script src="app.js?v=20261205-chart" defer></script>
   </body>
 </html>

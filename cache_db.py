@@ -1,4 +1,4 @@
-"""Thread-safe SQLite caching and search history store for Stock Analyzer."""
+"""Thread-safe SQLite caching, search history, watchlist, and settings store."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ DEFAULT_TTLS = {
     "news": 30 * 60,              # 30 minutes
     "analysis": 10 * 60,          # 10 minutes
     "watchlist": 15 * 60,         # 15 minutes
+    "quote": 5 * 60,              # 5 minutes
+    "catalog": 7 * 24 * 60 * 60,  # 7 days
 }
 
 _WRITE_LOCK = threading.Lock()
@@ -86,6 +88,32 @@ def _ensure_schema(conn: sqlite3.Connection, path_key: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_pinned_watchlist_time
                 ON pinned_watchlist (added_at DESC);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS paper_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                shares INTEGER NOT NULL,
+                entry REAL NOT NULL,
+                stop REAL NOT NULL,
+                target REAL,
+                opened_at REAL NOT NULL,
+                opened_day TEXT NOT NULL,
+                exit_price REAL,
+                closed_at REAL,
+                closed_day TEXT,
+                pnl REAL,
+                status TEXT NOT NULL DEFAULT 'open'
+            );
+            CREATE INDEX IF NOT EXISTS idx_paper_trades_status
+                ON paper_trades (status, opened_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_paper_trades_day
+                ON paper_trades (opened_day);
             """
         )
         conn.commit()
@@ -408,5 +436,234 @@ def get_cache_stats(db_path: Path | None = None) -> dict[str, Any]:
             "total_hits": total_hits,
             "namespaces": namespaces,
         }
+    finally:
+        conn.close()
+
+
+def get_dhan_credentials(db_path: Path | None = None) -> dict[str, str]:
+    """Return Dhan client_id and access_token from env vars or local SQLite settings."""
+    env_cid = os.environ.get("DHAN_CLIENT_ID", "").strip()
+    env_tok = os.environ.get("DHAN_ACCESS_TOKEN", "").strip()
+    if env_cid and env_tok:
+        return {"client_id": env_cid, "access_token": env_tok, "source": "env"}
+
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN ('dhan_client_id', 'dhan_access_token')"
+        ).fetchall()
+        vals = {row["setting_key"]: row["setting_value"] for row in rows}
+        cid = vals.get("dhan_client_id", "").strip() or env_cid
+        tok = vals.get("dhan_access_token", "").strip() or env_tok
+        return {
+            "client_id": cid,
+            "access_token": tok,
+            "source": "sqlite" if (cid and tok) else "none",
+        }
+    finally:
+        conn.close()
+
+
+def set_dhan_credentials(client_id: str, access_token: str, db_path: Path | None = None) -> None:
+    """Persist Dhan API v2 client_id and access_token in local SQLite settings."""
+    now = time.time()
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            for key, val in [("dhan_client_id", client_id.strip()), ("dhan_access_token", access_token.strip())]:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (setting_key, setting_value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(setting_key) DO UPDATE SET
+                        setting_value = excluded.setting_value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, val, now),
+                )
+            conn.commit()
+    finally:
+        conn.close()
+
+
+IST_OFFSET = 5.5 * 60 * 60
+
+
+def ist_day(ts: float | None = None) -> str:
+    """IST calendar day for a timestamp: the paper log counts Indian market days."""
+    stamp = time.time() if ts is None else ts
+    return time.strftime("%Y-%m-%d", time.gmtime(stamp + IST_OFFSET))
+
+
+def _paper_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "symbol": row["symbol"],
+        "shares": int(row["shares"]),
+        "entry": float(row["entry"]),
+        "stop": float(row["stop"]),
+        "target": float(row["target"]) if row["target"] is not None else None,
+        "opened_at": _format_iso(float(row["opened_at"])),
+        "opened_day": row["opened_day"],
+        "exit_price": float(row["exit_price"]) if row["exit_price"] is not None else None,
+        "closed_at": _format_iso(float(row["closed_at"])) if row["closed_at"] else None,
+        "closed_day": row["closed_day"],
+        "pnl": float(row["pnl"]) if row["pnl"] is not None else None,
+        "status": row["status"],
+    }
+
+
+def record_paper_trade(
+    symbol: str,
+    shares: int,
+    entry: float,
+    stop: float,
+    target: float | None = None,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Log a long paper trade. No order is placed anywhere."""
+    clean = (symbol or "").strip().upper()
+    if not clean:
+        raise ValueError("symbol is required")
+    try:
+        share_count = int(shares)
+        entry_price = float(entry)
+        stop_price = float(stop)
+        target_price = float(target) if target not in (None, "") else None
+    except (TypeError, ValueError):
+        raise ValueError("shares, entry and stop must be numbers") from None
+    if share_count < 1:
+        raise ValueError("shares must be at least 1")
+    if entry_price <= 0 or stop_price <= 0:
+        raise ValueError("entry and stop must be positive")
+    if stop_price >= entry_price:
+        raise ValueError("a long paper trade needs a stop below its entry")
+
+    now = time.time()
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            cursor = conn.execute(
+                """
+                INSERT INTO paper_trades
+                    (symbol, shares, entry, stop, target, opened_at, opened_day, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'open')
+                """,
+                (clean, share_count, entry_price, stop_price, target_price, now, ist_day(now)),
+            )
+            conn.commit()
+            trade_id = int(cursor.lastrowid)
+        row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+        return _paper_dict(row)
+    finally:
+        conn.close()
+
+
+def close_paper_trade(trade_id: int, exit_price: float, *, db_path: Path | None = None) -> dict[str, Any]:
+    """Close a paper trade at an exit price and store the realised P&L."""
+    try:
+        trade_id = int(trade_id)
+        exit_value = float(exit_price)
+    except (TypeError, ValueError):
+        raise ValueError("a trade id and an exit price are required") from None
+    if exit_value <= 0:
+        raise ValueError("exit price must be positive")
+
+    conn = _connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no paper trade with id {trade_id}")
+        if row["status"] == "closed":
+            raise ValueError(f"paper trade {trade_id} is already closed")
+
+        now = time.time()
+        pnl = (exit_value - float(row["entry"])) * int(row["shares"])
+        with _WRITE_LOCK:
+            conn.execute(
+                """
+                UPDATE paper_trades
+                SET status = 'closed', exit_price = ?, closed_at = ?, closed_day = ?, pnl = ?
+                WHERE id = ?
+                """,
+                (exit_value, now, ist_day(now), pnl, trade_id),
+            )
+            conn.commit()
+        updated = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+        return _paper_dict(updated)
+    finally:
+        conn.close()
+
+
+def list_paper_trades(
+    limit: int = 25,
+    day: str | None = None,
+    *,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Recent paper trades, newest first, optionally for one IST day."""
+    conn = _connect(db_path)
+    try:
+        if day:
+            rows = conn.execute(
+                "SELECT * FROM paper_trades WHERE opened_day = ? ORDER BY opened_at DESC LIMIT ?",
+                (day, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM paper_trades ORDER BY opened_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [_paper_dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def paper_trade_stats(day: str | None = None, *, db_path: Path | None = None) -> dict[str, Any]:
+    """What the risk checks need: trades taken today, realised P&L today, open exposure."""
+    target_day = day or ist_day()
+    conn = _connect(db_path)
+    try:
+        open_row = conn.execute(
+            """
+            SELECT COUNT(*) AS open_count,
+                   COALESCE(SUM(shares * entry), 0) AS open_capital
+            FROM paper_trades WHERE status = 'open'
+            """
+        ).fetchone()
+        today_row = conn.execute(
+            """
+            SELECT COUNT(*) AS trades_today,
+                   COALESCE(SUM(CASE WHEN status = 'closed' AND closed_day = ? THEN pnl ELSE 0 END), 0) AS realized
+            FROM paper_trades WHERE opened_day = ?
+            """,
+            (target_day, target_day),
+        ).fetchone()
+        closed_today = conn.execute(
+            "SELECT COUNT(*) AS n FROM paper_trades WHERE closed_day = ?",
+            (target_day,),
+        ).fetchone()
+        return {
+            "day": target_day,
+            "trades_today": int(today_row["trades_today"] or 0),
+            "realized_pnl_today": round(float(today_row["realized"] or 0.0), 2),
+            "closed_today": int(closed_today["n"] or 0),
+            "open_trades": int(open_row["open_count"] or 0),
+            "open_capital": round(float(open_row["open_capital"] or 0.0), 2),
+        }
+    finally:
+        conn.close()
+
+
+def clear_dhan_credentials(db_path: Path | None = None) -> None:
+    """Remove stored Dhan API v2 credentials from local SQLite settings."""
+    conn = _connect(db_path)
+    try:
+        with _WRITE_LOCK:
+            conn.execute(
+                "DELETE FROM app_settings WHERE setting_key IN ('dhan_client_id', 'dhan_access_token')"
+            )
+            conn.commit()
     finally:
         conn.close()

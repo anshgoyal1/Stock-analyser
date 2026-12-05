@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import email.utils
 import json
 import math
@@ -31,7 +32,8 @@ import yfinance as yf
 from curl_cffi import requests as curl_requests
 
 from cache_db import cache_get, cache_set, record_recent_search
-from stock_search import fuzzy_search_stocks, upsert_instrument
+from dhan_client import fetch_dhan_daily_history, has_dhan_credentials
+from stock_search import fuzzy_search_stocks, get_instrument_meta, upsert_instrument
 
 
 @dataclass
@@ -296,16 +298,19 @@ def symbol_candidates(
     cleaned = re.sub(r"[^A-Za-z0-9]", "", raw).upper()
     candidates: list[str] = []
 
+    def _is_analyzable(sym: str) -> bool:
+        return sym.endswith((".NS", ".BO")) or (sym.startswith("^") and not sym.startswith("^DHAN_"))
+
     fuzzy_hits = fuzzy_search_stocks(raw, limit=6, include_remote=False)
     for hit in fuzzy_hits:
-        if hit["score"] >= 95.0:
+        if hit["score"] >= 95.0 and _is_analyzable(hit["symbol"]):
             candidates.append(hit["symbol"])
 
     if cleaned:
         candidates.extend([f"{cleaned}.NS", f"{cleaned}.BO"])
 
     for hit in fuzzy_hits:
-        if hit["score"] >= 62.0:
+        if hit["score"] >= 62.0 and _is_analyzable(hit["symbol"]):
             candidates.append(hit["symbol"])
 
     try:
@@ -328,9 +333,10 @@ def symbol_candidates(
     seen = set()
     uniq = []
     for item in candidates:
-        if item not in seen:
+        if item not in seen and _is_analyzable(item):
             seen.add(item)
             uniq.append(item)
+    uniq = uniq[:4]
 
     if uniq:
         cache_set("search", cache_key, uniq)
@@ -351,6 +357,19 @@ def fetch_yahoo_history(
         if isinstance(cached, list) and cached:
             return _deserialize_history(cached)
 
+    if interval == "1d" and has_dhan_credentials():
+        meta = get_instrument_meta(symbol)
+        if meta and meta.get("dhan_security_id") and meta.get("dhan_segment"):
+            dhan_df = fetch_dhan_daily_history(
+                meta["dhan_security_id"],
+                meta["dhan_segment"],
+                meta.get("dhan_instrument") or "EQUITY",
+                period=period,
+            )
+            if dhan_df is not None and not dhan_df.empty:
+                cache_set("history", cache_key, _serialize_history(dhan_df))
+                return dhan_df
+
     payload = yahoo_get_json(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
         {"range": period, "interval": interval, "events": "div,splits"},
@@ -367,14 +386,20 @@ def fetch_yahoo_history(
         raise RuntimeError("Yahoo chart response did not include price history.")
 
     result = results[0]
+    meta = result.get("meta") or {}
     timestamps = result.get("timestamp") or []
     quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
     adjclose = ((result.get("indicators") or {}).get("adjclose") or [{}])[0].get("adjclose")
 
+    ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    is_daily_plus = interval.endswith(("d", "wk", "mo"))
+
     rows = []
     for idx, ts in enumerate(timestamps):
+        ist_dt = dt.datetime.fromtimestamp(float(ts), tz=ist).replace(tzinfo=None)
+        bar_dt = pd.Timestamp(ist_dt.date()) if is_daily_plus else pd.Timestamp(ist_dt)
         row = {
-            "Date": pd.to_datetime(ts, unit="s"),
+            "Date": bar_dt,
             "Open": safe_float((quote.get("open") or [None])[idx]),
             "High": safe_float((quote.get("high") or [None])[idx]),
             "Low": safe_float((quote.get("low") or [None])[idx]),
@@ -385,10 +410,60 @@ def fetch_yahoo_history(
         rows.append(row)
 
     df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.set_index("Date").sort_index()
+        df = df[~df.index.duplicated(keep="last")]
+
+    # Yahoo often leaves today's bar Close as None (or omits today's bar) while putting today's
+    # live/closing price in meta.regularMarketPrice — fill/append it before dropna().
+    reg_price = safe_float(meta.get("regularMarketPrice"))
+    if reg_price is not None:
+        reg_time = meta.get("regularMarketTime")
+        if reg_time:
+            reg_ist = dt.datetime.fromtimestamp(float(reg_time), tz=ist).replace(tzinfo=None)
+            market_ts = pd.Timestamp(reg_ist.date()) if is_daily_plus else pd.Timestamp(reg_ist)
+        elif not df.empty:
+            market_ts = df.index[-1]
+        else:
+            market_ts = pd.Timestamp(dt.datetime.now(ist).date())
+
+        reg_open = safe_float(meta.get("regularMarketOpen"))
+        reg_high = safe_float(meta.get("regularMarketDayHigh"))
+        reg_low = safe_float(meta.get("regularMarketDayLow"))
+        reg_vol = safe_float(meta.get("regularMarketVolume"))
+
+        if df.empty or market_ts > df.index[-1]:
+            new_row = pd.DataFrame(
+                [
+                    {
+                        "Open": reg_open or reg_price,
+                        "High": max(v for v in (reg_high, reg_price) if v is not None),
+                        "Low": min(v for v in (reg_low, reg_price) if v is not None),
+                        "Close": reg_price,
+                        "Adj Close": reg_price,
+                        "Volume": reg_vol or 0.0,
+                    }
+                ],
+                index=[market_ts],
+            )
+            df = new_row if df.empty else pd.concat([df, new_row]).sort_index()
+        elif market_ts == df.index[-1]:
+            cur_close = safe_float(df.loc[market_ts, "Close"])
+            if cur_close is None or is_daily_plus:
+                df.loc[market_ts, "Close"] = reg_price
+                df.loc[market_ts, "Adj Close"] = reg_price
+                if safe_float(df.loc[market_ts, "Open"]) is None:
+                    df.loc[market_ts, "Open"] = reg_open or reg_price
+                cur_high = safe_float(df.loc[market_ts, "High"])
+                df.loc[market_ts, "High"] = max(v for v in (cur_high, reg_high, reg_price) if v is not None)
+                cur_low = safe_float(df.loc[market_ts, "Low"])
+                df.loc[market_ts, "Low"] = min(v for v in (cur_low, reg_low, reg_price) if v is not None)
+                if safe_float(df.loc[market_ts, "Volume"]) is None and reg_vol is not None:
+                    df.loc[market_ts, "Volume"] = reg_vol
+
     if df.empty:
         raise RuntimeError("Yahoo chart response was empty.")
 
-    df = df.set_index("Date").sort_index()
     clean_df = df.dropna(subset=["Close"]).copy()
     if not clean_df.empty:
         cache_set("history", cache_key, _serialize_history(clean_df))
@@ -1246,7 +1321,26 @@ def analyze(
     cache_meta = cache_set("analysis", analysis_key, payload)
     result.cache = cache_meta
     record_recent_search(payload)
-    upsert_instrument(symbol, company_name, source="analyzed")
+    chg_pct = None
+    daily_candles = (timeframe_charts.get("daily") or {}).get("candles") or chart_data or []
+    if len(daily_candles) >= 2 and daily_candles[-2].get("close"):
+        prev_c = float(daily_candles[-2]["close"])
+        if prev_c:
+            chg_pct = round(((float(current_price) / prev_c) - 1.0) * 100.0, 2)
+    price_rounded = round(float(current_price), 2)
+    upsert_instrument(
+        symbol,
+        company_name,
+        ref_price=price_rounded,
+        ref_change_pct=chg_pct,
+        source="analyzed",
+    )
+    cache_set(
+        "quote",
+        symbol.upper(),
+        {"price": price_rounded, "change_pct": chg_pct, "source": "analysis"},
+        ttl_seconds=120,
+    )
     return result
 
 

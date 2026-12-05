@@ -10,6 +10,9 @@ const layerBtns = [...document.querySelectorAll(".layer-btn")];
 const quickPickBtns = [...document.querySelectorAll("#quick-picks .chip")];
 const productTabs = [...document.querySelectorAll("#product-tabs .ticket-tab")];
 const varietyBtns = [...document.querySelectorAll("#variety-tabs .variety-btn")];
+const navTabs = [...document.querySelectorAll(".nav-tab[data-tab]")];
+const tabViews = [...document.querySelectorAll(".tab-view[data-view]")];
+const jumpTabBtns = [...document.querySelectorAll("[data-jump-tab]")];
 const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8001" : "";
 
 const els = {
@@ -21,12 +24,24 @@ const els = {
   themeToggle: document.querySelector("#theme-toggle"),
   themeIcon: document.querySelector("#theme-icon"),
   themeLabel: document.querySelector("#theme-label"),
+  cachePill: document.querySelector("#cache-pill"),
   cacheStatsText: document.querySelector("#cache-stats-text"),
   clearCacheBtn: document.querySelector("#clear-cache-btn"),
+  refreshStatsBtn: document.querySelector("#refresh-stats-btn"),
   recentGroup: document.querySelector("#recent-group"),
   recentList: document.querySelector("#recent-list"),
+  savedWatchCount: document.querySelector("#saved-watch-count"),
+  newsCountBadge: document.querySelector("#news-count-badge"),
+  stockRibbon: document.querySelector("#stock-ribbon"),
+  ribbonExchange: document.querySelector("#ribbon-exchange"),
+  ribbonSymbol: document.querySelector("#ribbon-symbol"),
+  ribbonCompany: document.querySelector("#ribbon-company"),
+  ribbonPrice: document.querySelector("#ribbon-price"),
+  ribbonChange: document.querySelector("#ribbon-change"),
+  ribbonAction: document.querySelector("#ribbon-action"),
   exchangeBadge: document.querySelector("#exchange-badge"),
   symbol: document.querySelector("#symbol"),
+  heroPinBtn: document.querySelector("#hero-pin-btn"),
   returnPills: document.querySelector("#return-pills"),
   company: document.querySelector("#company"),
   price: document.querySelector("#price"),
@@ -50,34 +65,52 @@ const els = {
   stopLoss: document.querySelector("#stop-loss"),
   slDelta: document.querySelector("#sl-delta"),
   chart: document.querySelector("#price-chart"),
+  chartFullscreenBtn: document.querySelector("#chart-fullscreen-btn"),
   chartSubtitle: document.querySelector("#chart-subtitle"),
   chartTooltip: document.querySelector("#chart-tooltip"),
   ohlcStrip: document.querySelector("#ohlc-strip"),
+  terminalLevelsMini: document.querySelector("#terminal-levels-mini"),
   zoneGrid: document.querySelector("#zone-grid"),
   zoneSubtitle: document.querySelector("#zone-subtitle"),
   technicalGrid: document.querySelector("#technical-grid"),
+  techNotesBox: document.querySelector("#tech-notes-box"),
   fundamentalGrid: document.querySelector("#fundamental-grid"),
   movementGrid: document.querySelector("#movement-grid"),
+  fundNotesBox: document.querySelector("#fund-notes-box"),
   notes: document.querySelector("#notes"),
   news: document.querySelector("#news"),
   warnings: document.querySelector("#warnings"),
+  savedWatchlistMeta: document.querySelector("#saved-watchlist-meta"),
+  savedWatchlistGrid: document.querySelector("#saved-watchlist-grid"),
   watchlistGrid: document.querySelector("#watchlist-grid"),
   watchlistStatus: document.querySelector("#watchlist-status"),
   watchlistCacheBadge: document.querySelector("#watchlist-cache-badge"),
   refreshWatchlist: document.querySelector("#refresh-watchlist"),
-  toggleWatchlist: document.querySelector("#toggle-watchlist"),
   watchlistPanel: document.querySelector("#watchlist-panel"),
   ticketQty: document.querySelector("#ticket-qty"),
   ticketEntry: document.querySelector("#ticket-entry"),
   ticketTp: document.querySelector("#ticket-tp"),
   ticketSl: document.querySelector("#ticket-sl"),
   ticketSummary: document.querySelector("#ticket-summary"),
+  dbPathLabel: document.querySelector("#db-path-label"),
+  cacheOverviewGrid: document.querySelector("#cache-overview-grid"),
+  cacheNamespacesTable: document.querySelector("#cache-namespaces-table"),
+  recentHistoryTable: document.querySelector("#recent-history-table"),
+  dhanStatusText: document.querySelector("#dhan-status-text"),
+  dhanModeBadge: document.querySelector("#dhan-mode-badge"),
+  dhanSyncBtn: document.querySelector("#dhan-sync-btn"),
+  dhanConfigForm: document.querySelector("#dhan-config-form"),
+  dhanClientId: document.querySelector("#dhan-client-id"),
+  dhanAccessToken: document.querySelector("#dhan-access-token"),
+  dhanClearBtn: document.querySelector("#dhan-clear-btn"),
 };
 
 let activeData = null;
+let activePlatformTab = "terminal";
 let activeTimeframe = "daily";
 let activeWatchlist = "short_term";
 let watchlistData = null;
+let savedWatchlistItems = [];
 let activeProduct = "CNC";
 let activeVariety = "Limit";
 let allSearchResults = [];
@@ -355,6 +388,35 @@ function drawCandlestickChart(frame, currency = "INR", rec = null) {
   const maxVolume = Math.max(...rows.map((row) => Number(row.volume) || 0), 1);
   const yVolume = (value) => volumeTop + volumeH - (Number(value) / maxVolume) * volumeH;
   const yRsi = (value) => rsiTop + (1 - Math.max(0, Math.min(100, Number(value))) / 100) * rsiH;
+  const axisBottom = rsiTop + rsiH;
+
+  // Time axis: evenly spaced ticks across the frame, each with a vertical gridline
+  // through all three panels and a date under the RSI panel.
+  const tickCount = rows.length >= 6 ? Math.min(7, rows.length) : Math.max(2, rows.length);
+  const tickIndices = [];
+  for (let i = 0; i < tickCount; i += 1) {
+    const index = Math.round((i * (rows.length - 1)) / Math.max(1, tickCount - 1));
+    if (!tickIndices.includes(index)) tickIndices.push(index);
+  }
+  const timeGrid = tickIndices
+    .map(
+      (index) =>
+        `<line x1="${xCenter(index).toFixed(2)}" x2="${xCenter(index).toFixed(2)}" y1="${pad.top}" y2="${axisBottom}" stroke="${p.grid}" stroke-dasharray="2 7" />`,
+    )
+    .join("");
+  const timeAxis = tickIndices
+    .map((index, position) => {
+      const x = xCenter(index);
+      const isFirst = position === 0;
+      const isLast = position === tickIndices.length - 1;
+      const anchor = isFirst ? "start" : isLast ? "end" : "middle";
+      const labelX = isFirst ? pad.left : isLast ? width - pad.right : x;
+      return `
+        <line x1="${x.toFixed(2)}" x2="${x.toFixed(2)}" y1="${axisBottom}" y2="${axisBottom + 5}" stroke="${p.axisText}" opacity="0.55" />
+        <text x="${labelX.toFixed(2)}" y="${axisBottom + 19}" text-anchor="${anchor}" fill="${p.axisText}" font-family="ui-monospace, monospace" font-size="11">${escapeHtml(rows[index].date)}</text>
+      `;
+    })
+    .join("");
 
   const gridLines = [0, 0.25, 0.5, 0.75, 1]
     .map((ratio) => {
@@ -484,6 +546,7 @@ function drawCandlestickChart(frame, currency = "INR", rec = null) {
       <rect x="${pad.left}" y="${volumeTop}" width="${plotW}" height="${volumeH}" fill="${p.surface}" stroke="${p.border}" />
       <rect x="${pad.left}" y="${rsiTop}" width="${plotW}" height="${rsiH}" fill="${p.surface}" stroke="${p.border}" />
       ${gridLines}
+      ${timeGrid}
       ${zoneRects}
       ${targetLines}
       ${trendPath}
@@ -504,9 +567,6 @@ function drawCandlestickChart(frame, currency = "INR", rec = null) {
       <text x="${width - pad.right + 12}" y="${(lastY + 4).toFixed(2)}" fill="#FFFFFF" font-family="ui-monospace, monospace" font-size="11" font-weight="800">${number(lastClose)}</text>
       <text x="${pad.left}" y="${volumeTop - 7}" fill="${p.axisText}" font-size="10.5" font-weight="700">VOLUME</text>
       <text x="${pad.left}" y="${rsiTop - 7}" fill="${p.axisText}" font-size="10.5" font-weight="700">RSI (14)</text>
-      <text x="${pad.left}" y="${height - 14}" fill="${p.axisText}" font-family="ui-monospace, monospace" font-size="11">${escapeHtml(first.date)}</text>
-      <text x="${xCenter(Math.floor(rows.length / 2)) - 34}" y="${height - 14}" fill="${p.axisText}" font-family="ui-monospace, monospace" font-size="11">${escapeHtml(mid.date)}</text>
-      <text x="${width - pad.right - 74}" y="${height - 14}" fill="${p.axisText}" font-family="ui-monospace, monospace" font-size="11">${escapeHtml(last.date)}</text>
       <text x="${pad.left}" y="18" fill="${p.purple}" font-size="11.5" font-weight="700">${trendLabel}</text>
       <g transform="translate(${width - 378}, 18)" font-size="11.5" fill="${p.axisText}">
         <circle cx="0" cy="-3" r="4" fill="${p.purple}" /><text x="9" y="1">SMA20</text>
@@ -519,9 +579,10 @@ function drawCandlestickChart(frame, currency = "INR", rec = null) {
         <line class="crosshair-h" x1="${pad.left}" x2="${width - pad.right}" y1="0" y2="0" stroke="${p.crosshair}" stroke-width="1" stroke-dasharray="4 4" />
         <rect class="crosshair-price-bg" x="${width - pad.right + 6}" y="0" width="82" height="20" rx="4" fill="${p.crosshairBadge}" />
         <text class="crosshair-price" x="${width - pad.right + 12}" y="0" fill="${p.crosshairInk}" font-family="ui-monospace, monospace" font-size="11" font-weight="800"></text>
-        <rect class="crosshair-date-bg" x="0" y="${height - 30}" width="84" height="20" rx="4" fill="${p.crosshairBadge}" />
-        <text class="crosshair-date" x="0" y="${height - 16}" fill="${p.crosshairInk}" font-family="ui-monospace, monospace" font-size="11" font-weight="800"></text>
+        <rect class="crosshair-date-bg" x="0" y="${axisBottom + 2}" width="84" height="17" rx="4" fill="${p.crosshairBadge}" />
+        <text class="crosshair-date" x="0" y="${axisBottom + 15}" fill="${p.crosshairInk}" font-family="ui-monospace, monospace" font-size="11" font-weight="800"></text>
       </g>
+      ${timeAxis}
       ${hits}
     </svg>
   `;
@@ -685,6 +746,443 @@ function watchCard(item, index, mode) {
   `;
 }
 
+function setChartFullscreen(force) {
+  const panel = els.chart ? els.chart.closest(".chart-panel") : null;
+  if (!panel) return;
+  const next = typeof force === "boolean" ? force : !panel.classList.contains("is-fullscreen");
+  panel.classList.toggle("is-fullscreen", next);
+  document.body.classList.toggle("chart-fullscreen-open", next);
+  if (els.chartFullscreenBtn) {
+    els.chartFullscreenBtn.textContent = next ? "✕ Exit full screen" : "⤢ Full screen";
+    els.chartFullscreenBtn.setAttribute("aria-pressed", next ? "true" : "false");
+    els.chartFullscreenBtn.title = next ? "Exit full screen (Esc)" : "Full screen (F)";
+  }
+}
+
+// ---------------------------------------------------------------- Day Trade tab
+let dayTradeLoaded = false;
+let dayTradePlan = null;
+const dtEls = {
+  scanBtn: document.querySelector("#dt-scan-btn"),
+  scanGrid: document.querySelector("#dt-scan-grid"),
+  scanStatus: document.querySelector("#dt-scan-status"),
+  symbol: document.querySelector("#dt-symbol"),
+  budget: document.querySelector("#dt-budget"),
+  maxLoss: document.querySelector("#dt-maxloss"),
+  stop: document.querySelector("#dt-stop"),
+  target: document.querySelector("#dt-target"),
+  planBtn: document.querySelector("#dt-plan-btn"),
+  planStatus: document.querySelector("#dt-plan-status"),
+  planGrid: document.querySelector("#dt-plan-grid"),
+  odds: document.querySelector("#dt-odds"),
+  size: document.querySelector("#dt-size"),
+  risk: document.querySelector("#dt-risk"),
+  notes: document.querySelector("#dt-notes"),
+  paperLogBtn: document.querySelector("#dt-paper-log-btn"),
+  paperTable: document.querySelector("#dt-paper-table"),
+  paperStatus: document.querySelector("#dt-paper-status"),
+};
+
+const dtMoney = (value) =>
+  value === null || value === undefined
+    ? "—"
+    : `₹${Number(value).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+const dtNum = (value) => (value === null || value === undefined ? "—" : Number(value).toFixed(2));
+
+async function loadDayTradeScan() {
+  if (!dtEls.scanGrid) return;
+  dtEls.scanStatus.textContent = "Scanning daily setups…";
+  try {
+    const response = await fetch(`${API_BASE}/api/daytrade/scan?limit=24`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "scan failed");
+    dtEls.scanStatus.textContent = `${data.hits} setup${data.hits === 1 ? "" : "s"} in ${data.scanned} symbols · ${data.source || "daily closes"}`;
+    if (!(data.results || []).length) {
+      dtEls.scanGrid.innerHTML = '<p class="watchlist-hint">No daily setups right now. The scanner reads daily closes, so quiet days come back empty.</p>';
+      return;
+    }
+    dtEls.scanGrid.innerHTML = data.results
+      .map((row) => {
+        const changeClass = (row.change_pct || 0) >= 0 ? "up" : "down";
+        const change = row.change_pct === null || row.change_pct === undefined ? "—" : `${row.change_pct.toFixed(2)}%`;
+        const pills = (row.setups || [])
+          .map((setup) => `<span class="dt-setup-pill">${escapeHtml(String(setup.setup).replace(/_/g, " "))}</span>`)
+          .join("");
+        return `<button type="button" class="level-card dt-scan-card" data-dt-symbol="${escapeHtml(row.symbol)}">
+            <div class="level-top"><span>${escapeHtml(row.ticker)}</span><em class="mono ${changeClass}">${change}</em></div>
+            <strong class="mono">${dtMoney(row.price)} · RSI ${row.rsi ?? "—"}</strong>
+            <div class="dt-setup-row">${pills}</div>
+          </button>`;
+      })
+      .join("");
+    dtEls.scanGrid.querySelectorAll("[data-dt-symbol]").forEach((card) => {
+      card.addEventListener("click", () => {
+        dtEls.symbol.value = card.dataset.dtSymbol;
+        buildDayTradePlan();
+      });
+    });
+  } catch (error) {
+    dtEls.scanStatus.textContent = `Scan failed: ${error.message}`;
+  }
+}
+
+async function buildDayTradePlan() {
+  if (!dtEls.planBtn || !dtEls.symbol) return;
+  const symbol = (dtEls.symbol.value || "").trim();
+  if (!symbol) {
+    dtEls.planStatus.textContent = "Enter an NSE/BSE symbol or name first.";
+    return;
+  }
+  const params = new URLSearchParams({
+    symbol,
+    budget: dtEls.budget?.value || "100000",
+    max_loss: dtEls.maxLoss?.value || "1000",
+    stop: dtEls.stop?.value || "or_mid",
+    target_r: dtEls.target?.value || "2",
+  });
+  dtEls.planBtn.disabled = true;
+  dtEls.planStatus.textContent = `Building the pre-trade plan for ${symbol}…`;
+  try {
+    const response = await fetch(`${API_BASE}/api/daytrade/plan?${params.toString()}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "plan failed");
+    renderDayTradePlan(data);
+  } catch (error) {
+    dtEls.planStatus.textContent = `Could not build the plan: ${error.message}`;
+  } finally {
+    dtEls.planBtn.disabled = false;
+  }
+}
+
+function renderDayTradePlan(data) {
+  dayTradePlan = data;
+  const plan = data.plan;
+  const entry = data.entry || {};
+  const or = data.opening_range || {};
+  const session = data.session_date ? `session ${data.session_date}${data.market_open ? " · live" : " · last completed"}` : "";
+  dtEls.planStatus.textContent = `${data.symbol} · ${session} · ${data.session_bars} five-minute bars`;
+
+  const cards = [
+    { label: "Opening Range", value: `${dtNum(or.low)} – ${dtNum(or.high)}`, delta: `mid ${dtNum(or.mid)}` },
+    {
+      label: "Entry",
+      value: entry.state === "triggered" ? dtNum(entry.price) : String(entry.state || "—").toUpperCase(),
+      delta: entry.time ? `${entry.time} IST · ${entry.detail || ""}` : entry.detail || "",
+    },
+    {
+      label: "Stop",
+      value: plan ? dtNum(plan.stop) : "—",
+      delta: plan ? `${plan.stop_rule} · risk ${dtNum(plan.risk_per_share)}/share` : "no entry yet",
+    },
+    {
+      label: "Target",
+      value: plan ? dtNum(plan.target) : "—",
+      delta: plan ? `${plan.rr}R · flat by ${plan.flat_by} IST` : "no entry yet",
+    },
+  ];
+  dtEls.planGrid.innerHTML = cards
+    .map(
+      (card) => `<div class="level-card">
+        <div class="level-top"><span>${escapeHtml(card.label)}</span><em class="level-delta mono">${escapeHtml(card.delta)}</em></div>
+        <strong class="mono">${escapeHtml(card.value)}</strong>
+      </div>`,
+    )
+    .join("");
+
+  const machine = data.time_machine || {};
+  if (machine.available) {
+    const rows = [
+      ["Target first", machine.target_first_pct],
+      ["Stop first", machine.stop_first_pct],
+      ["Open at close", machine.open_at_close_pct],
+    ];
+    const history = machine.history && machine.history.fired
+      ? ` · same rule fired ${machine.history.fired}× earlier, ${machine.history.hit_rate_pct ?? "—"}% hit the target`
+      : "";
+    dtEls.odds.innerHTML = `<div class="panel-head"><div>
+        <h3>Time Machine</h3>
+        <p>${Number(machine.replays).toLocaleString("en-IN")} replays from ${machine.sessions} past sessions · seed ${machine.seed}</p>
+      </div></div>
+      <div class="dt-odds-rows">${rows
+        .map(
+          ([label, value]) => `<div class="dt-odds-row">
+            <span>${label}</span>
+            <div class="dt-odds-track"><div class="dt-odds-fill" style="width:${Math.max(0, Math.min(100, Number(value) || 0))}%"></div></div>
+            <strong class="mono">${Number(value).toFixed(1)}%</strong>
+          </div>`,
+        )
+        .join("")}</div>
+      <p class="dt-verdict">${escapeHtml(machine.verdict || "")}${escapeHtml(history)}</p>`;
+  } else {
+    dtEls.odds.innerHTML = `<p class="watchlist-hint">Time Machine unavailable: ${escapeHtml(machine.reason || "no triggered entry yet")}</p>`;
+  }
+
+  const sizing = data.sizing;
+  const metrics = [
+    ["Shares", sizing ? String(sizing.shares) : "—"],
+    ["Capital", sizing ? dtMoney(sizing.capital) : "—"],
+    ["Loss at stop", sizing ? dtMoney(sizing.loss_at_stop) : "—"],
+    ["Binding limit", sizing ? sizing.binding : "—"],
+  ];
+  dtEls.size.innerHTML = metrics
+    .map(
+      ([label, value]) => `<div class="level-card"><div class="level-top"><span>${label}</span></div><strong class="mono">${escapeHtml(value)}</strong></div>`,
+    )
+    .join("");
+
+  const risk = data.risk || {};
+  const verdictClass = risk.verdict === "PASS" ? "pass" : "block";
+  dtEls.risk.innerHTML = `<p class="dt-risk-verdict ${verdictClass}">${escapeHtml(risk.verdict || "—")}${risk.reason ? ` · ${escapeHtml(risk.reason)}` : ""}</p>` +
+    (risk.checks || [])
+      .map(
+        (check) => `<div class="dt-check ${check.ok ? "" : "bad"}">${check.ok ? "✓" : "✕"} ${escapeHtml(check.rule)} — ${escapeHtml(check.detail)}</div>`,
+      )
+      .join("");
+
+  const notes = [...(data.notes || []), ...(data.warnings || [])];
+  dtEls.notes.innerHTML = notes.map((note) => `<p class="dt-verdict">${escapeHtml(note)}</p>`).join("");
+
+  if (dtEls.paperLogBtn) dtEls.paperLogBtn.disabled = !(plan && sizing && sizing.shares > 0);
+  if (dtEls.paperStatus && data.paper) {
+    dtEls.paperStatus.textContent = `${data.paper.trades_today}/${data.paper.max_trades_per_day} trades today · realised ${dtMoney(
+      data.paper.realized_pnl_today,
+    )} · ${data.paper.open_trades} open`;
+  }
+}
+
+async function loadPaperTrades() {
+  if (!dtEls.paperTable) return;
+  try {
+    const response = await fetch(`${API_BASE}/api/daytrade/paper?limit=10`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "could not load the paper log");
+    const trades = data.trades || [];
+    const stats = data.stats || {};
+    if (dtEls.paperStatus && !dayTradePlan) {
+      dtEls.paperStatus.textContent = `${stats.trades_today ?? 0} trades today · realised ${dtMoney(
+        stats.realized_pnl_today,
+      )} · ${stats.open_trades ?? 0} open · ${dtMoney(stats.open_capital)} at risk`;
+    }
+    if (!trades.length) {
+      dtEls.paperTable.innerHTML =
+        '<p class="watchlist-hint">No paper trades yet. Build a plan, then log it — the risk checks read this log.</p>';
+      return;
+    }
+    const rows = trades
+      .map((trade) => {
+        const hasPnl = trade.pnl !== null && trade.pnl !== undefined;
+        const pnl = hasPnl ? `${trade.pnl >= 0 ? "+" : ""}${dtMoney(trade.pnl)}` : "—";
+        const pnlClass = hasPnl ? (trade.pnl >= 0 ? "good" : "bad") : "";
+        const action =
+          trade.status === "open"
+            ? `<input type="number" class="dt-exit mono" data-dt-exit="${trade.id}" step="0.05" placeholder="exit" />
+               <button type="button" class="link-btn" data-dt-close="${trade.id}">Close</button>`
+            : `<span class="mono">${dtNum(trade.exit_price)}</span>`;
+        return `<tr>
+          <td class="mono">${escapeHtml(trade.symbol)}</td>
+          <td class="mono">${trade.shares}</td>
+          <td class="mono">${dtNum(trade.entry)}</td>
+          <td class="mono">${dtNum(trade.stop)}</td>
+          <td>${trade.status}</td>
+          <td class="mono ${pnlClass}">${pnl}</td>
+          <td>${action}</td>
+        </tr>`;
+      })
+      .join("");
+    dtEls.paperTable.innerHTML = `<table class="dt-table">
+        <thead><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Stop</th><th>Status</th><th>P&amp;L</th><th>Exit</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    dtEls.paperTable.querySelectorAll("[data-dt-close]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const id = button.dataset.dtClose;
+        const input = dtEls.paperTable.querySelector(`[data-dt-exit="${id}"]`);
+        closePaperTrade(id, input ? input.value : "");
+      });
+    });
+  } catch (error) {
+    if (dtEls.paperTable) {
+      dtEls.paperTable.innerHTML = `<p class="watchlist-hint">Paper log unavailable: ${escapeHtml(error.message)}</p>`;
+    }
+  }
+}
+
+async function logPaperTrade() {
+  if (!dayTradePlan || !dayTradePlan.plan || !dayTradePlan.sizing) return;
+  const body = {
+    symbol: dayTradePlan.symbol,
+    shares: dayTradePlan.sizing.shares,
+    entry: dayTradePlan.plan.entry,
+    stop: dayTradePlan.plan.stop,
+    target: dayTradePlan.plan.target,
+  };
+  try {
+    const response = await fetch(`${API_BASE}/api/daytrade/paper`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "could not log the trade");
+    await loadPaperTrades();
+    await buildDayTradePlan();
+  } catch (error) {
+    if (dtEls.paperStatus) dtEls.paperStatus.textContent = `Could not log the trade: ${error.message}`;
+  }
+}
+
+async function closePaperTrade(id, exitPrice) {
+  const price = Number(exitPrice);
+  if (!price || price <= 0) {
+    if (dtEls.paperStatus) dtEls.paperStatus.textContent = "Enter an exit price for that trade first.";
+    return;
+  }
+  try {
+    const response = await fetch(`${API_BASE}/api/daytrade/paper/close`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: Number(id), exit_price: price }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "could not close the trade");
+    await loadPaperTrades();
+    await buildDayTradePlan();
+  } catch (error) {
+    if (dtEls.paperStatus) dtEls.paperStatus.textContent = `Could not close the trade: ${error.message}`;
+  }
+}
+
+if (dtEls.paperLogBtn) dtEls.paperLogBtn.addEventListener("click", logPaperTrade);
+if (dtEls.scanBtn) dtEls.scanBtn.addEventListener("click", loadDayTradeScan);
+if (els.chartFullscreenBtn) els.chartFullscreenBtn.addEventListener("click", () => setChartFullscreen());
+if (dtEls.planBtn) dtEls.planBtn.addEventListener("click", buildDayTradePlan);
+if (dtEls.symbol) {
+  dtEls.symbol.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      buildDayTradePlan();
+    }
+  });
+}
+
+function updateRibbonVisibility() {
+  if (!els.stockRibbon) return;
+  const showOnTab = activePlatformTab === "technicals" || activePlatformTab === "fundamentals" || activePlatformTab === "news";
+  els.stockRibbon.classList.toggle("hidden", !(showOnTab && activeData));
+}
+
+function switchPlatformTab(tabName) {
+  const valid = new Set(["terminal", "watchlist", "daytrade", "technicals", "fundamentals", "news", "system"]);
+  const target = valid.has(tabName) ? tabName : "terminal";
+  activePlatformTab = target;
+  setChartFullscreen(false);
+  if (target === "daytrade" && !dayTradeLoaded) {
+    dayTradeLoaded = true;
+    loadDayTradeScan();
+    loadPaperTrades();
+  }
+
+  navTabs.forEach((btn) => {
+    const isActive = btn.dataset.tab === target;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+  });
+
+  tabViews.forEach((view) => {
+    const isActive = view.dataset.view === target;
+    view.classList.toggle("hidden", !isActive);
+    view.classList.toggle("active", isActive);
+  });
+
+  localStorage.setItem("dhan_active_tab", target);
+  if (window.location.hash !== `#${target}`) {
+    history.replaceState(null, "", `#${target}`);
+  }
+  updateRibbonVisibility();
+
+  if (target === "watchlist") {
+    loadPinnedWatchlist();
+    if (!watchlistData) {
+      loadWatchlist(false);
+    }
+  } else if (target === "system") {
+    refreshCacheStats();
+    loadRecentSearches();
+    loadDhanStatus();
+  }
+}
+
+function renderSavedWatchlist() {
+  if (els.savedWatchCount) {
+    els.savedWatchCount.textContent = String(savedWatchlistItems.length);
+    els.savedWatchCount.classList.toggle("hidden", savedWatchlistItems.length === 0);
+  }
+  if (els.savedWatchlistMeta) {
+    els.savedWatchlistMeta.textContent = `${savedWatchlistItems.length} saved`;
+  }
+  if (!els.savedWatchlistGrid) return;
+
+  if (!savedWatchlistItems.length) {
+    els.savedWatchlistGrid.innerHTML = `<p class="empty">No pinned instruments yet. Click <strong>+</strong> in search or <strong>+ Watchlist</strong> on Terminal.</p>`;
+    return;
+  }
+
+  els.savedWatchlistGrid.innerHTML = savedWatchlistItems
+    .map(
+      (item) => `
+        <div class="saved-card" data-saved-symbol="${escapeHtml(item.symbol)}" tabindex="0" role="button">
+          <div class="saved-card-meta">
+            <div class="symbol-row">
+              <strong class="mono">${escapeHtml(item.ticker || item.symbol)}</strong>
+              <span class="search-tag exch">${escapeHtml(item.exchange || "NSE")}</span>
+            </div>
+            <span>${escapeHtml(item.name || item.symbol)}</span>
+          </div>
+          <button
+            type="button"
+            class="saved-remove-btn"
+            data-remove-symbol="${escapeHtml(item.symbol)}"
+            title="Remove from saved watchlist"
+            aria-label="Remove ${escapeHtml(item.ticker || item.symbol)}"
+          >×</button>
+        </div>
+      `,
+    )
+    .join("");
+
+  els.savedWatchlistGrid.querySelectorAll("[data-remove-symbol]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const sym = btn.dataset.removeSymbol;
+      const found = savedWatchlistItems.find((i) => i.symbol === sym);
+      if (found) togglePinnedWatchlistItem(found);
+    });
+  });
+
+  els.savedWatchlistGrid.querySelectorAll(".saved-card[data-saved-symbol]").forEach((card) => {
+    const openItem = () => {
+      const sym = card.dataset.savedSymbol;
+      els.stock.value = sym.startsWith("^") ? sym : sym.replace(/\.(NS|BO)$/, "");
+      switchPlatformTab("terminal");
+      runAnalysis(false);
+    };
+    card.addEventListener("click", openItem);
+    card.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openItem();
+      }
+    });
+  });
+}
+
+function syncHeroPinButton() {
+  if (!els.heroPinBtn || !activeData) return;
+  const isPinned = pinnedWatchlist.has(activeData.symbol);
+  els.heroPinBtn.classList.toggle("pinned", isPinned);
+  els.heroPinBtn.textContent = isPinned ? "✓ In Watchlist" : "+ Watchlist";
+}
+
 function renderWatchlist() {
   if (!watchlistData) return;
   watchlistTabs.forEach((tab) => {
@@ -699,8 +1197,8 @@ function renderWatchlist() {
   els.watchlistGrid.querySelectorAll(".watch-card[data-symbol]").forEach((card) => {
     const loadSymbol = () => {
       els.stock.value = card.dataset.symbol.replace(/\.(NS|BO)$/, "");
+      switchPlatformTab("terminal");
       runAnalysis(false);
-      window.scrollTo({ top: document.querySelector("#status-bar").offsetTop - 12, behavior: "smooth" });
     };
     card.addEventListener("click", loadSymbol);
     card.addEventListener("keydown", (event) => {
@@ -713,9 +1211,7 @@ function renderWatchlist() {
 }
 
 async function loadWatchlist(force = false) {
-  if (!els.watchlistPanel || !els.watchlistGrid) return;
-  els.watchlistPanel.classList.remove("collapsed");
-  els.toggleWatchlist.textContent = "Close Watchlist";
+  if (!els.watchlistGrid) return;
   els.watchlistStatus.textContent = force
     ? "Refreshing live watchlist across NSE universe..."
     : "Loading ranked short-term and long-term setups...";
@@ -881,7 +1377,49 @@ function render(data) {
   els.slDelta.className = "level-delta mono down";
 
   syncTicketDefaults(data);
+  syncHeroPinButton();
   renderChartPane();
+
+  // Populate compact Active Stock Ribbon for non-Terminal tabs
+  els.ribbonExchange.textContent = exchange;
+  els.ribbonSymbol.textContent = symbolText;
+  els.ribbonCompany.textContent = data.company_name;
+  els.ribbonPrice.textContent = money(current, currency);
+  if (dailyCandles.length >= 2) {
+    const prevClose = Number(dailyCandles[dailyCandles.length - 2].close);
+    const diff = current - prevClose;
+    const diffPct = prevClose ? diff / prevClose : null;
+    els.ribbonChange.className = `day-change mono ${diff >= 0 ? "up" : "down"}`;
+    els.ribbonChange.textContent = `${diff >= 0 ? "+" : ""}${number(diff)} (${pct(diffPct, true)})`;
+    els.ribbonChange.classList.remove("hidden");
+  } else {
+    els.ribbonChange.classList.add("hidden");
+  }
+  els.ribbonAction.textContent = rec.action;
+  els.ribbonAction.className = `ribbon-action ${String(rec.action).toLowerCase()}`;
+  updateRibbonVisibility();
+
+  // Populate Terminal sidebar mini key levels
+  if (els.terminalLevelsMini) {
+    els.terminalLevelsMini.innerHTML = [
+      metric(
+        "Nearest Demand",
+        tech.nearest_demand_zone
+          ? `${money(tech.nearest_demand_zone.low, currency)} – ${money(tech.nearest_demand_zone.high, currency)}`
+          : "N/A",
+        "up-text",
+      ),
+      metric(
+        "Nearest Supply",
+        tech.nearest_supply_zone
+          ? `${money(tech.nearest_supply_zone.low, currency)} – ${money(tech.nearest_supply_zone.high, currency)}`
+          : "N/A",
+        "down-text",
+      ),
+      metric("60D Support", money(tech.support_60d, currency)),
+      metric("60D Resistance", money(tech.resistance_60d, currency)),
+    ].join("");
+  }
 
   const rsiTone = tech.rsi14 >= 70 ? "down-text" : tech.rsi14 <= 30 ? "up-text" : "";
   const macdTone = tech.macd > tech.macd_signal ? "up-text" : "down-text";
@@ -891,7 +1429,9 @@ function render(data) {
     metric("SMA 200", money(tech.sma200, currency)),
     metric("RSI (14)", number(tech.rsi14), rsiTone),
     metric("MACD / Signal", `${number(tech.macd)} / ${number(tech.macd_signal)}`, macdTone),
+    metric("ATR (14) / Pivot", `${number(tech.atr14)} / ${money(tech.pivot, currency)}`),
     metric("Support / Resistance", `${money(tech.support_60d, currency)} / ${money(tech.resistance_60d, currency)}`),
+    metric("Volume / 20D Avg", `${compact(tech.volume)} / ${compact(tech.volume_20_avg)}`),
     metric(
       "Nearest Demand",
       tech.nearest_demand_zone
@@ -911,35 +1451,58 @@ function render(data) {
     metric("Trailing PE", number(fund.trailing_pe)),
     metric("Forward PE", number(fund.forward_pe)),
     metric("Price to Book", number(fund.price_to_book)),
+    metric("Dividend Yield", fund.dividend_yield !== null && fund.dividend_yield !== undefined ? `${number(fund.dividend_yield)}%` : "N/A"),
     metric("Debt to Equity", number(fund.debt_to_equity)),
+    metric("Current Ratio", number(fund.current_ratio)),
     metric("ROE", pct(fund.return_on_equity), fund.return_on_equity >= 0.15 ? "up-text" : ""),
+    metric("ROA", pct(fund.return_on_assets)),
     metric("Profit Margin", pct(fund.profit_margin), fund.profit_margin >= 0.1 ? "up-text" : ""),
+    metric("Operating Margin", pct(fund.operating_margin)),
+    metric("Revenue Growth", pct(fund.revenue_growth, true), fund.revenue_growth > 0 ? "up-text" : fund.revenue_growth < 0 ? "down-text" : ""),
     metric("Earnings Growth", pct(fund.earnings_growth, true), fund.earnings_growth > 0 ? "up-text" : fund.earnings_growth < 0 ? "down-text" : ""),
+    metric("Book Value", money(fund.book_value, currency)),
+    metric("EPS (TTM)", money(fund.eps_trailing, currency)),
+    metric("EPS (Forward)", money(fund.eps_forward, currency)),
   ].join("");
 
+  const bestDay = hist.best_day;
+  const worstDay = hist.worst_day;
   els.movementGrid.innerHTML = [
-    metric("1W / 1M Return", `${pct(returns["1w"], true)} / ${pct(returns["1m"], true)}`),
-    metric("3M / 6M Return", `${pct(returns["3m"], true)} / ${pct(returns["6m"], true)}`),
+    metric("1W Return", pct(returns["1w"], true), returns["1w"] >= 0 ? "up-text" : "down-text"),
+    metric("1M Return", pct(returns["1m"], true), returns["1m"] >= 0 ? "up-text" : "down-text"),
+    metric("3M Return", pct(returns["3m"], true), returns["3m"] >= 0 ? "up-text" : "down-text"),
+    metric("6M Return", pct(returns["6m"], true), returns["6m"] >= 0 ? "up-text" : "down-text"),
     metric("1Y Return", pct(returns["1y"], true), returns["1y"] >= 0 ? "up-text" : "down-text"),
     metric("52W High / Low", `${money(week52.high, currency)} / ${money(week52.low, currency)}`),
     metric("Annual Volatility", pct(hist.annualized_volatility)),
     metric("Max Drawdown", pct(hist.max_drawdown), "down-text"),
+    metric("Best Day", bestDay ? `${pct(bestDay.return, true)} (${bestDay.date})` : "N/A", "up-text"),
+    metric("Worst Day", worstDay ? `${pct(worstDay.return, true)} (${worstDay.date})` : "N/A", "down-text"),
   ].join("");
 
   const fNotes = data.scoring.fundamental_notes || [];
   const tNotes = data.scoring.technical_notes || [];
-  els.notes.innerHTML = `
+  const fundGroupHtml = `
     <div class="note-group">
       <h4>Fundamentals Score: <span class="mono">${data.scoring.fundamental_score}</span></h4>
       ${fNotes.map((note) => `<div class="note-item"><span class="note-dot"></span><span>${escapeHtml(note)}</span></div>`).join("")}
     </div>
+  `;
+  const techGroupHtml = `
     <div class="note-group">
       <h4>Technicals Score: <span class="mono">${data.scoring.technical_score}</span></h4>
       ${tNotes.map((note) => `<div class="note-item"><span class="note-dot"></span><span>${escapeHtml(note)}</span></div>`).join("")}
     </div>
   `;
+  els.notes.innerHTML = `${fundGroupHtml}${techGroupHtml}`;
+  if (els.techNotesBox) els.techNotesBox.innerHTML = techGroupHtml;
+  if (els.fundNotesBox) els.fundNotesBox.innerHTML = fundGroupHtml;
 
   const news = data.news || [];
+  if (els.newsCountBadge) {
+    els.newsCountBadge.textContent = String(news.length);
+    els.newsCountBadge.classList.toggle("hidden", news.length === 0);
+  }
   els.news.innerHTML = news.length
     ? news
         .map(
@@ -967,29 +1530,143 @@ function render(data) {
   });
 }
 
+function renderCacheSystemView(stats) {
+  if (!stats) return;
+  if (els.dbPathLabel) {
+    els.dbPathLabel.textContent = `Database: ${stats.db_path || "data/stock_cache.db"}`;
+  }
+  if (els.cacheOverviewGrid) {
+    els.cacheOverviewGrid.innerHTML = [
+      `<div class="level-card"><div class="level-top"><span>Active Entries</span></div><strong class="mono">${stats.active_entries ?? 0}</strong></div>`,
+      `<div class="level-card"><div class="level-top"><span>Total Entries</span></div><strong class="mono">${stats.total_entries ?? 0}</strong></div>`,
+      `<div class="level-card"><div class="level-top"><span>Cache Hits</span></div><strong class="mono up-text">${stats.total_hits ?? 0}</strong></div>`,
+      `<div class="level-card"><div class="level-top"><span>SQLite DB Size</span></div><strong class="mono">${formatBytes(stats.size_bytes)}</strong></div>`,
+    ].join("");
+  }
+  if (els.cacheNamespacesTable) {
+    const entries = Object.entries(stats.namespaces || {});
+    els.cacheNamespacesTable.innerHTML = entries.length
+      ? `
+        <table class="cache-table">
+          <thead>
+            <tr>
+              <th>Namespace</th>
+              <th>Active</th>
+              <th>Total</th>
+              <th>Hits</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${entries
+              .map(
+                ([ns, info]) => `
+                  <tr>
+                    <td><strong class="mono">${escapeHtml(ns)}</strong></td>
+                    <td class="mono">${info.active}</td>
+                    <td class="mono">${info.total}</td>
+                    <td class="mono">${info.hits}</td>
+                    <td><button type="button" class="link-btn" data-clear-ns="${escapeHtml(ns)}">Clear ${escapeHtml(ns)}</button></td>
+                  </tr>
+                `,
+              )
+              .join("")}
+          </tbody>
+        </table>
+      `
+      : `<p class="empty">No cached namespaces stored yet.</p>`;
+
+    els.cacheNamespacesTable.querySelectorAll("[data-clear-ns]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const ns = btn.dataset.clearNs;
+        const res = await fetch(`${API_BASE}/api/cache/clear?namespace=${encodeURIComponent(ns)}`, { method: "POST" });
+        if (res.ok) {
+          const payload = await res.json();
+          if (ns === "watchlist") watchlistData = null;
+          refreshCacheStats();
+          setStatus(`Cleared ${payload.cleared} entries from "${ns}" SQLite cache.`);
+        }
+      });
+    });
+  }
+}
+
 async function refreshCacheStats() {
   try {
     const response = await fetch(`${API_BASE}/api/cache`);
     if (!response.ok) return;
     const stats = await response.json();
     els.cacheStatsText.textContent = `SQLite · ${stats.active_entries} cached · ${stats.total_hits} hits · ${formatBytes(stats.size_bytes)}`;
+    renderCacheSystemView(stats);
   } catch {
     // Ignore stats failure
   }
 }
 
+function renderRecentHistoryTable(recent) {
+  if (!els.recentHistoryTable) return;
+  if (!recent.length) {
+    els.recentHistoryTable.innerHTML = `<p class="empty">No recent searches recorded yet.</p>`;
+    return;
+  }
+  els.recentHistoryTable.innerHTML = `
+    <table class="cache-table">
+      <thead>
+        <tr>
+          <th>Symbol</th>
+          <th>Company</th>
+          <th>Price</th>
+          <th>Signal</th>
+          <th>Score</th>
+          <th>Searched At</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${recent
+          .map((item) => {
+            const sym = String(item.symbol || "");
+            const shortSym = sym.replace(/\.(NS|BO)$/, "");
+            const actionCls = String(item.action || "hold").toLowerCase();
+            return `
+              <tr class="clickable-row" data-history-sym="${escapeHtml(shortSym)}">
+                <td><strong class="mono">${escapeHtml(sym)}</strong></td>
+                <td>${escapeHtml(item.company_name || shortSym)}</td>
+                <td class="mono">${money(item.current_price, item.currency || "INR")}</td>
+                <td><span class="chip-badge ${actionCls}">${escapeHtml(item.action || "N/A")}</span></td>
+                <td class="mono">${number(item.combined_score)}</td>
+                <td class="mono">${escapeHtml(item.searched_at || "")}</td>
+              </tr>
+            `;
+          })
+          .join("")}
+      </tbody>
+    </table>
+  `;
+
+  els.recentHistoryTable.querySelectorAll("[data-history-sym]").forEach((row) => {
+    row.addEventListener("click", () => {
+      els.stock.value = row.dataset.historySym;
+      switchPlatformTab("terminal");
+      runAnalysis(false);
+    });
+  });
+}
+
 async function loadRecentSearches() {
   try {
-    const response = await fetch(`${API_BASE}/api/recent?limit=6`);
+    const response = await fetch(`${API_BASE}/api/recent?limit=12`);
     if (!response.ok) return;
     const data = await response.json();
     const recent = data.recent || [];
+    renderRecentHistoryTable(recent);
+
     if (!recent.length) {
       els.recentGroup.classList.add("hidden");
       return;
     }
     els.recentGroup.classList.remove("hidden");
     els.recentList.innerHTML = recent
+      .slice(0, 6)
       .map((item) => {
         const shortSym = String(item.symbol || "").replace(/\.(NS|BO)$/, "");
         const actionCls = String(item.action || "hold").toLowerCase();
@@ -1104,19 +1781,49 @@ varietyBtns.forEach((btn) => {
   input.addEventListener("input", renderTicket);
 });
 
+navTabs.forEach((tab) => {
+  tab.addEventListener("click", () => {
+    switchPlatformTab(tab.dataset.tab);
+  });
+});
+
+jumpTabBtns.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switchPlatformTab(btn.dataset.jumpTab);
+  });
+});
+
+if (els.cachePill) {
+  els.cachePill.addEventListener("click", () => {
+    switchPlatformTab("system");
+  });
+}
+
+if (els.refreshStatsBtn) {
+  els.refreshStatsBtn.addEventListener("click", () => {
+    refreshCacheStats();
+    loadRecentSearches();
+  });
+}
+
+if (els.heroPinBtn) {
+  els.heroPinBtn.addEventListener("click", () => {
+    if (!activeData) return;
+    togglePinnedWatchlistItem({
+      symbol: activeData.symbol,
+      ticker: String(activeData.symbol || "").replace(/\.(NS|BO)$/, ""),
+      name: activeData.company_name,
+      exchange: String(activeData.symbol || "").endsWith(".BO") ? "BSE" : "NSE",
+      category: "Stocks",
+    });
+  });
+}
+
 watchlistTabs.forEach((tab) => {
   tab.addEventListener("click", () => {
     activeWatchlist = tab.dataset.watchlist;
     renderWatchlist();
   });
-});
-
-els.toggleWatchlist.addEventListener("click", () => {
-  const isCollapsed = els.watchlistPanel.classList.toggle("collapsed");
-  els.toggleWatchlist.textContent = isCollapsed ? "Open Watchlist" : "Close Watchlist";
-  if (!isCollapsed && !watchlistData) {
-    loadWatchlist(false);
-  }
 });
 
 els.refreshWatchlist.addEventListener("click", () => {
@@ -1140,12 +1847,96 @@ els.clearCacheBtn.addEventListener("click", async () => {
   }
 });
 
+async function loadDhanStatus() {
+  try {
+    const response = await fetch(`${API_BASE}/api/dhan/config`);
+    if (!response.ok) return;
+    const info = await response.json();
+    if (els.dhanModeBadge) {
+      els.dhanModeBadge.classList.remove("cached", "live");
+      if (info.configured) {
+        els.dhanModeBadge.classList.add("live");
+        els.dhanModeBadge.textContent = `DhanHQ v2 Active (${info.client_id_masked})`;
+      } else {
+        els.dhanModeBadge.classList.add("cached");
+        els.dhanModeBadge.textContent = "Public Scrip Master";
+      }
+    }
+    if (els.dhanStatusText) {
+      els.dhanStatusText.textContent = info.configured
+        ? `Authenticated DhanHQ v2 Data API active (${info.source}) · Market Quote & Daily Historical enabled.`
+        : "Public api-scrip-master.csv active (NSE/BSE Equities, ETFs, Indices, Futures). Add optional Client ID + Access Token for DhanHQ v2 live OHLC/historical feeds.";
+    }
+  } catch {
+    // Ignore status fetch failure
+  }
+}
+
+if (els.dhanSyncBtn) {
+  els.dhanSyncBtn.addEventListener("click", async () => {
+    els.dhanSyncBtn.disabled = true;
+    els.dhanSyncBtn.textContent = "Syncing…";
+    try {
+      const response = await fetch(`${API_BASE}/api/dhan/sync`, { method: "POST" });
+      if (!response.ok) throw new Error("Dhan sync failed");
+      const data = await response.json();
+      refreshCacheStats();
+      loadDhanStatus();
+      setStatus(`Synced ${data.synced} instruments from DhanHQ public scrip master & NSE lists.`);
+    } catch {
+      setStatus("Could not sync DhanHQ scrip master.", "error");
+    } finally {
+      els.dhanSyncBtn.disabled = false;
+      els.dhanSyncBtn.textContent = "↻ Sync Dhan Master CSV";
+    }
+  });
+}
+
+if (els.dhanConfigForm) {
+  els.dhanConfigForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const clientId = els.dhanClientId.value.trim();
+    const accessToken = els.dhanAccessToken.value.trim();
+    if (!clientId || !accessToken) {
+      setStatus("Enter both Dhan Client ID and Access Token.", "error");
+      return;
+    }
+    const response = await fetch(`${API_BASE}/api/dhan/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, access_token: accessToken }),
+    });
+    if (response.ok) {
+      els.dhanAccessToken.value = "";
+      loadDhanStatus();
+      setStatus("Saved DhanHQ API v2 credentials locally in SQLite.");
+    } else {
+      setStatus("Could not save DhanHQ credentials.", "error");
+    }
+  });
+}
+
+if (els.dhanClearBtn) {
+  els.dhanClearBtn.addEventListener("click", async () => {
+    const response = await fetch(`${API_BASE}/api/dhan/config`, { method: "DELETE" });
+    if (response.ok) {
+      els.dhanClientId.value = "";
+      els.dhanAccessToken.value = "";
+      loadDhanStatus();
+      setStatus("Cleared DhanHQ credentials; using public scrip master + Yahoo Finance.");
+    }
+  });
+}
+
 async function loadPinnedWatchlist() {
   try {
     const response = await fetch(`${API_BASE}/api/watchlist/saved`);
     if (!response.ok) return;
     const data = await response.json();
-    pinnedWatchlist = new Set((data.items || []).map((item) => item.symbol));
+    savedWatchlistItems = data.items || [];
+    pinnedWatchlist = new Set(savedWatchlistItems.map((item) => item.symbol));
+    renderSavedWatchlist();
+    syncHeroPinButton();
   } catch {
     // Ignore saved watchlist fetch failure
   }
@@ -1165,9 +1956,14 @@ async function togglePinnedWatchlistItem(item) {
     });
     if (!response.ok) return;
     const data = await response.json();
-    pinnedWatchlist = new Set((data.items || []).map((row) => row.symbol));
-    renderSearchDropdown(searchLastQuery, allSearchResults);
-    setStatus(`${data.pinned ? "Added" : "Removed"} ${item.ticker} ${data.pinned ? "to" : "from"} saved watchlist.`);
+    savedWatchlistItems = data.items || [];
+    pinnedWatchlist = new Set(savedWatchlistItems.map((row) => row.symbol));
+    renderSavedWatchlist();
+    syncHeroPinButton();
+    if (allSearchResults.length) {
+      renderSearchDropdown(searchLastQuery, allSearchResults);
+    }
+    setStatus(`${data.pinned ? "Added" : "Removed"} ${item.ticker || item.symbol} ${data.pinned ? "to" : "from"} saved watchlist.`);
   } catch {
     // Ignore toggle failure
   }
@@ -1190,6 +1986,9 @@ function selectSearchResult(item) {
   }
   els.stock.value = item.symbol.startsWith("^") ? item.symbol : (item.ticker || item.symbol.replace(/\.(NS|BO)$/, ""));
   closeSearchDropdown();
+  if (activePlatformTab === "watchlist" || activePlatformTab === "system") {
+    switchPlatformTab("terminal");
+  }
   runAnalysis(false);
 }
 
@@ -1325,34 +2124,35 @@ function updateSearchHighlight() {
 }
 
 const CLIENT_FALLBACK_CATALOG = [
-  { symbol: "TCS.NS", ticker: "TCS", name: "Tata Consultancy Services Limited", exchange: "NSE", category: "Stocks", price: 2572.5, change_pct: 0.84, aliases: "tata consultancy" },
-  { symbol: "TATAMOTORS.NS", ticker: "TATAMOTORS", name: "Tata Motors Limited", exchange: "NSE", category: "Stocks", price: 818.45, change_pct: -1.12, aliases: "nexon,harrier,safari,jaguar" },
-  { symbol: "TATASTEEL.NS", ticker: "TATASTEEL", name: "Tata Steel Limited", exchange: "NSE", category: "Stocks", price: 148.35, change_pct: -0.74, aliases: "tiscon" },
-  { symbol: "TATAPOWER.NS", ticker: "TATAPOWER", name: "Tata Power Company Limited", exchange: "NSE", category: "Stocks", price: 428.7, change_pct: 0.96, aliases: "tata power" },
-  { symbol: "TATACONSUM.NS", ticker: "TATACONSUM", name: "Tata Consumer Products Limited", exchange: "NSE", category: "Stocks", price: 968.9, change_pct: 0.44, aliases: "tata tea,tetley" },
-  { symbol: "TATAELXSI.NS", ticker: "TATAELXSI", name: "Tata Elxsi Limited", exchange: "NSE", category: "Stocks", price: 6740.0, change_pct: 0.72, aliases: "tata elxsi" },
-  { symbol: "TATACHEM.NS", ticker: "TATACHEM", name: "Tata Chemicals Limited", exchange: "NSE", category: "Stocks", price: 1042.3, change_pct: 0.41, aliases: "tata chemicals" },
-  { symbol: "TATACOMM.NS", ticker: "TATACOMM", name: "Tata Communications Limited", exchange: "NSE", category: "Stocks", price: 1785.6, change_pct: 0.95, aliases: "tata communications" },
-  { symbol: "TATAINVEST.NS", ticker: "TATAINVEST", name: "Tata Investment Corporation Limited", exchange: "NSE", category: "Stocks", price: 6520.0, change_pct: 1.32, aliases: "tata investment" },
-  { symbol: "TATATECH.NS", ticker: "TATATECH", name: "Tata Technologies Limited", exchange: "NSE", category: "Stocks", price: 924.8, change_pct: 1.04, aliases: "tata technologies" },
-  { symbol: "TITAN.NS", ticker: "TITAN", name: "Titan Company Limited", exchange: "NSE", category: "Stocks", price: 3312.75, change_pct: 1.64, aliases: "tanishq,fastrack,sonata" },
-  { symbol: "TRENT.NS", ticker: "TRENT", name: "Trent Limited", exchange: "NSE", category: "Stocks", price: 6480.0, change_pct: 2.34, aliases: "zudio,westside" },
-  { symbol: "INDHOTEL.NS", ticker: "INDHOTEL", name: "The Indian Hotels Company Limited", exchange: "NSE", category: "Stocks", price: 792.4, change_pct: 1.48, aliases: "taj hotels,ginger" },
-  { symbol: "RELIANCE.NS", ticker: "RELIANCE", name: "Reliance Industries Limited", exchange: "NSE", category: "Stocks", price: 1284.5, change_pct: 1.18, aliases: "jio,jiomart,ril" },
-  { symbol: "HDFCBANK.NS", ticker: "HDFCBANK", name: "HDFC Bank Limited", exchange: "NSE", category: "Stocks", price: 1742.8, change_pct: 0.62, aliases: "hdfc bank" },
-  { symbol: "ICICIBANK.NS", ticker: "ICICIBANK", name: "ICICI Bank Limited", exchange: "NSE", category: "Stocks", price: 1298.4, change_pct: -0.34, aliases: "icici bank" },
-  { symbol: "INFY.NS", ticker: "INFY", name: "Infosys Limited", exchange: "NSE", category: "Stocks", price: 1889.6, change_pct: -0.52, aliases: "infosys" },
-  { symbol: "SBIN.NS", ticker: "SBIN", name: "State Bank of India", exchange: "NSE", category: "Stocks", price: 836.25, change_pct: 0.91, aliases: "sbi,state bank" },
-  { symbol: "BHARTIARTL.NS", ticker: "BHARTIARTL", name: "Bharti Airtel Limited", exchange: "NSE", category: "Stocks", price: 1624.15, change_pct: 1.45, aliases: "airtel" },
-  { symbol: "NESTLEIND.NS", ticker: "NESTLEIND", name: "Nestle India Limited", exchange: "NSE", category: "Stocks", price: 2248.3, change_pct: 1.09, aliases: "maggi,nescafe,kitkat" },
-  { symbol: "HINDUNILVR.NS", ticker: "HINDUNILVR", name: "Hindustan Unilever Limited", exchange: "NSE", category: "Stocks", price: 2465.0, change_pct: -0.28, aliases: "dove,surf excel,lifebuoy" },
-  { symbol: "ITC.NS", ticker: "ITC", name: "ITC Limited", exchange: "NSE", category: "Stocks", price: 476.9, change_pct: 0.42, aliases: "aashirvaad,sunfeast,classmate" },
-  { symbol: "EICHERMOT.NS", ticker: "EICHERMOT", name: "Eicher Motors Limited", exchange: "NSE", category: "Stocks", price: 4892.2, change_pct: 1.92, aliases: "royal enfield,bullet" },
-  { symbol: "PIDILITIND.NS", ticker: "PIDILITIND", name: "Pidilite Industries Limited", exchange: "NSE", category: "Stocks", price: 3085.1, change_pct: 0.37, aliases: "fevicol,fevikwik" },
-  { symbol: "^NSEI", ticker: "NIFTY 50", name: "NIFTY 50 Index", exchange: "NSE", category: "Indices", price: 24188.65, change_pct: 0.68, aliases: "nifty" },
-  { symbol: "NIFTYBEES.NS", ticker: "NIFTYBEES", name: "Nippon India ETF Nifty 50 BeES", exchange: "NSE", category: "ETFs", price: 268.45, change_pct: 0.66, aliases: "nifty etf" },
-  { symbol: "NIFTY-FUT.NFO", ticker: "NIFTY FUT", name: "NIFTY 50 Current Month Futures", exchange: "NSE", category: "F&O", price: 24235.0, change_pct: 0.72, aliases: "nifty futures" },
-  { symbol: "PPFAS-FLEXI.MF", ticker: "PPFAS FLEXI", name: "Parag Parikh Flexi Cap Fund", exchange: "NSE", category: "Mutual Funds", price: 86.42, change_pct: 0.54, aliases: "parag parikh" },
+  { symbol: "TCS.NS", ticker: "TCS", name: "Tata Consultancy Services Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata consultancy" },
+  { symbol: "TMPV.NS", ticker: "TMPV", name: "Tata Motors Passenger Vehicles Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata motors,nexon,harrier,safari,jaguar" },
+  { symbol: "TMCV.NS", ticker: "TMCV", name: "Tata Motors Commercial Vehicles Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata motors,tata cv" },
+  { symbol: "TATASTEEL.NS", ticker: "TATASTEEL", name: "Tata Steel Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tiscon" },
+  { symbol: "TATAPOWER.NS", ticker: "TATAPOWER", name: "Tata Power Company Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata power" },
+  { symbol: "TATACONSUM.NS", ticker: "TATACONSUM", name: "Tata Consumer Products Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata tea,tetley" },
+  { symbol: "TATAELXSI.NS", ticker: "TATAELXSI", name: "Tata Elxsi Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata elxsi" },
+  { symbol: "TATACHEM.NS", ticker: "TATACHEM", name: "Tata Chemicals Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata chemicals" },
+  { symbol: "TATACOMM.NS", ticker: "TATACOMM", name: "Tata Communications Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata communications" },
+  { symbol: "TATAINVEST.NS", ticker: "TATAINVEST", name: "Tata Investment Corporation Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata investment" },
+  { symbol: "TATATECH.NS", ticker: "TATATECH", name: "Tata Technologies Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tata technologies" },
+  { symbol: "TITAN.NS", ticker: "TITAN", name: "Titan Company Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "tanishq,fastrack,sonata" },
+  { symbol: "TRENT.NS", ticker: "TRENT", name: "Trent Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "zudio,westside" },
+  { symbol: "INDHOTEL.NS", ticker: "INDHOTEL", name: "The Indian Hotels Company Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "taj hotels,ginger" },
+  { symbol: "RELIANCE.NS", ticker: "RELIANCE", name: "Reliance Industries Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "jio,jiomart,ril" },
+  { symbol: "HDFCBANK.NS", ticker: "HDFCBANK", name: "HDFC Bank Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "hdfc bank" },
+  { symbol: "ICICIBANK.NS", ticker: "ICICIBANK", name: "ICICI Bank Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "icici bank" },
+  { symbol: "INFY.NS", ticker: "INFY", name: "Infosys Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "infosys" },
+  { symbol: "SBIN.NS", ticker: "SBIN", name: "State Bank of India", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "sbi,state bank" },
+  { symbol: "BHARTIARTL.NS", ticker: "BHARTIARTL", name: "Bharti Airtel Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "airtel" },
+  { symbol: "NESTLEIND.NS", ticker: "NESTLEIND", name: "Nestle India Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "maggi,nescafe,kitkat" },
+  { symbol: "HINDUNILVR.NS", ticker: "HINDUNILVR", name: "Hindustan Unilever Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "dove,surf excel,lifebuoy" },
+  { symbol: "ITC.NS", ticker: "ITC", name: "ITC Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "aashirvaad,sunfeast,classmate" },
+  { symbol: "EICHERMOT.NS", ticker: "EICHERMOT", name: "Eicher Motors Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "royal enfield,bullet" },
+  { symbol: "PIDILITIND.NS", ticker: "PIDILITIND", name: "Pidilite Industries Limited", exchange: "NSE", category: "Stocks", price: null, change_pct: null, aliases: "fevicol,fevikwik" },
+  { symbol: "^NSEI", ticker: "NIFTY 50", name: "NIFTY 50 Index", exchange: "NSE", category: "Indices", price: null, change_pct: null, aliases: "nifty" },
+  { symbol: "NIFTYBEES.NS", ticker: "NIFTYBEES", name: "Nippon India ETF Nifty 50 BeES", exchange: "NSE", category: "ETFs", price: null, change_pct: null, aliases: "nifty etf" },
+  { symbol: "NIFTY-FUT.NFO", ticker: "NIFTY FUT", name: "NIFTY 50 Current Month Futures", exchange: "NSE", category: "F&O", price: null, change_pct: null, aliases: "nifty futures" },
+  { symbol: "PPFAS-FLEXI.MF", ticker: "PPFAS FLEXI", name: "Parag Parikh Flexi Cap Fund", exchange: "NSE", category: "Mutual Funds", price: null, change_pct: null, aliases: "parag parikh" },
 ];
 
 function clientFallbackSearch(query) {
@@ -1407,7 +2207,9 @@ async function fetchSearchSuggestions(query) {
     const localResults = data.results || [];
     renderSearchDropdown(query, localResults);
 
-    const needsQuotes = localResults.slice(0, 8).some((item) => item.price === null || item.price === undefined);
+    const needsQuotes = localResults.slice(0, 8).some(
+      (item) => !item.price_live || item.price === null || item.price === undefined,
+    );
     const needsRemote = query.trim().length >= 2 && localResults.length < 4;
     if (needsQuotes || needsRemote) {
       const remoteParams = new URLSearchParams({
@@ -1437,7 +2239,7 @@ els.stock.addEventListener("input", () => {
   const q = els.stock.value;
   searchDebounceTimer = setTimeout(() => {
     fetchSearchSuggestions(q);
-  }, 110);
+  }, 160);
 });
 
 els.stock.addEventListener("focus", () => {
@@ -1478,6 +2280,9 @@ document.addEventListener("click", (event) => {
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   closeSearchDropdown();
+  if (activePlatformTab === "watchlist" || activePlatformTab === "system") {
+    switchPlatformTab("terminal");
+  }
   runAnalysis(false);
 });
 
@@ -1491,13 +2296,17 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (inInput) return;
+  if (event.key === "Escape") {
+    setChartFullscreen(false);
+    return;
+  }
   const key = event.key.toLowerCase();
   if (key === "t") {
     applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   } else if (key === "r") {
     runAnalysis(true);
   } else if (key === "w") {
-    els.toggleWatchlist.click();
+    switchPlatformTab(activePlatformTab === "watchlist" ? "terminal" : "watchlist");
   } else if (key === "1") {
     activeTimeframe = "daily";
     renderChartPane();
@@ -1507,10 +2316,15 @@ document.addEventListener("keydown", (event) => {
   } else if (key === "3") {
     activeTimeframe = "monthly";
     renderChartPane();
+  } else if (key === "f") {
+    if (activePlatformTab !== "terminal") switchPlatformTab("terminal");
+    setChartFullscreen();
   }
 });
 
 applyTheme(localStorage.getItem("dhan_theme") || "dark");
+const initialHashTab = (window.location.hash || "").replace("#", "");
+switchPlatformTab(initialHashTab || localStorage.getItem("dhan_active_tab") || "terminal");
 refreshCacheStats();
 loadPinnedWatchlist();
 loadRecentSearches();

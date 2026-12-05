@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import difflib
 import io
 import json
@@ -17,119 +18,121 @@ from typing import Any
 import requests
 
 from cache_db import _connect, cache_get, cache_set
+from dhan_client import DHAN_SCRIP_MASTER_URL, fetch_dhan_ohlc_batch
 
 
 # Curated NSE/BSE multi-asset catalog:
 # (symbol, company_name, exchange, category, sector, brands_or_aliases, ref_price, ref_change_pct)
+# Note: ref_price/ref_change_pct are intentionally None for seeds so search always enriches live quotes.
 SEED_INSTRUMENTS: list[tuple[str, str, str, str, str, str, float | None, float | None]] = [
     # Stocks
-    ("RELIANCE.NS", "Reliance Industries Limited", "NSE", "Stocks", "Energy", "ril,jio,jiomart,trends,hamleys,mukesh ambani", 1284.50, 1.18),
-    ("TCS.NS", "Tata Consultancy Services Limited", "NSE", "Stocks", "IT", "tata consultancy,software,tcs ion", 2572.50, 0.84),
-    ("HDFCBANK.NS", "HDFC Bank Limited", "NSE", "Stocks", "Banking", "hdfc bank,payzapp,millennia", 1742.80, 0.62),
-    ("ICICIBANK.NS", "ICICI Bank Limited", "NSE", "Stocks", "Banking", "icici bank,imobile", 1298.40, -0.34),
-    ("BHARTIARTL.NS", "Bharti Airtel Limited", "NSE", "Stocks", "Telecom", "airtel,wynk,xstream,bharti telecom", 1624.15, 1.45),
-    ("INFY.NS", "Infosys Limited", "NSE", "Stocks", "IT", "infosys,infy,finacle,edgeverve", 1889.60, -0.52),
-    ("SBIN.NS", "State Bank of India", "NSE", "Stocks", "Banking", "sbi,yono,state bank india", 836.25, 0.91),
-    ("ITC.NS", "ITC Limited", "NSE", "Stocks", "FMCG", "aashirvaad,sunfeast,yippee,classmate,fiama,vivel,bingo,savlon,gold flake", 476.90, 0.42),
-    ("NESTLEIND.NS", "Nestle India Limited", "NSE", "Stocks", "FMCG", "maggi,nescafe,kitkat,munch,milkybar,cerelac,lactogen,everyday", 2248.30, 1.09),
-    ("HINDUNILVR.NS", "Hindustan Unilever Limited", "NSE", "Stocks", "FMCG", "hul,dove,surf excel,lifebuoy,lux,lakme,kissan,knorr,brook bond,taj mahal,rin,vim", 2465.00, -0.28),
-    ("TITAN.NS", "Titan Company Limited", "NSE", "Stocks", "Consumer", "tanishq,fastrack,sonata,caratlane,mia,eyecare,skinn", 3312.75, 1.64),
-    ("TATAMOTORS.NS", "Tata Motors Limited", "NSE", "Stocks", "Automobile", "nexon,harrier,safari,punch,tiago,jaguar,land rover,jlr", 818.45, -1.12),
-    ("EICHERMOT.NS", "Eicher Motors Limited", "NSE", "Stocks", "Automobile", "royal enfield,bullet,classic 350,himalayan,hunter", 4892.20, 1.92),
-    ("BAJAJ-AUTO.NS", "Bajaj Auto Limited", "NSE", "Stocks", "Automobile", "pulsar,chetak,dominar,ktm,triumph", 9140.50, 0.55),
-    ("TRENT.NS", "Trent Limited", "NSE", "Stocks", "Retail", "zudio,westside,star bazaar,zara india", 6480.00, 2.34),
-    ("ZOMATO.NS", "Zomato Limited", "NSE", "Stocks", "Consumer Tech", "zomato,blinkit,hyperpure,district", 268.40, 2.85),
-    ("ETERNAL.NS", "Eternal Limited", "NSE", "Stocks", "Consumer Tech", "eternal,zomato,blinkit,district", 268.40, 2.85),
-    ("PIDILITIND.NS", "Pidilite Industries Limited", "NSE", "Stocks", "Chemicals", "fevicol,fevikwik,dr fixit,m-seal,fevicryl", 3085.10, 0.37),
-    ("ASIANPAINT.NS", "Asian Paints Limited", "NSE", "Stocks", "Paints", "asian paints,royale,apex,tractor emulsion", 2514.60, -0.89),
-    ("BRITANNIA.NS", "Britannia Industries Limited", "NSE", "Stocks", "FMCG", "good day,marie gold,bourbon,little hearts,jim jam,milk bikis", 4985.00, 0.61),
-    ("MARICO.NS", "Marico Limited", "NSE", "Stocks", "FMCG", "parachute,saffola,livon,set wet,beardo", 632.80, 0.74),
-    ("COLPAL.NS", "Colgate-Palmolive (India) Limited", "NSE", "Stocks", "FMCG", "colgate,palmolive,maxfresh", 2790.20, -0.19),
-    ("DABUR.NS", "Dabur India Limited", "NSE", "Stocks", "FMCG", "chyawanprash,real juice,vatika,hajmola,odonil,red paste", 524.15, 0.29),
-    ("VBL.NS", "Varun Beverages Limited", "NSE", "Stocks", "Beverages", "pepsi,mountain dew,sting,tropicana,mirinda,aquafina,7up", 598.40, 1.51),
-    ("TATACONSUM.NS", "Tata Consumer Products Limited", "NSE", "Stocks", "FMCG", "tata tea,tata salt,tetley,starbucks india,himalayan water,sampann", 968.90, 0.44),
-    ("JUBLFOOD.NS", "Jubilant FoodWorks Limited", "NSE", "Stocks", "Consumer", "dominos,dunkin,popeyes", 662.30, 1.23),
-    ("PAGEIND.NS", "Page Industries Limited", "NSE", "Stocks", "Apparel", "jockey,speedo", 45210.00, -0.46),
-    ("DMART.NS", "Avenue Supermarts Limited", "NSE", "Stocks", "Retail", "dmart,d-mart,avenue supermarts", 3810.50, -0.63),
-    ("NYKAA.NS", "FSN E-Commerce Ventures Limited", "NSE", "Stocks", "Retail", "nykaa,nykaa fashion,dot & key", 174.85, 1.72),
-    ("PAYTM.NS", "One 97 Communications Limited", "NSE", "Stocks", "Fintech", "paytm,one97", 892.40, 3.15),
-    ("POLICYBZR.NS", "PB Fintech Limited", "NSE", "Stocks", "Fintech", "policybazaar,paisabazaar", 1842.60, 1.48),
-    ("NAUKRI.NS", "Info Edge (India) Limited", "NSE", "Stocks", "Consumer Tech", "naukri,99acres,jeevansathi,shiksha", 7895.00, 0.94),
-    ("LT.NS", "Larsen & Toubro Limited", "NSE", "Stocks", "Infrastructure", "l&t,larsen toubro", 3612.40, 0.77),
-    ("BAJFINANCE.NS", "Bajaj Finance Limited", "NSE", "Stocks", "Finance", "bajaj finance,bajaj emi", 6895.00, -0.41),
-    ("BAJAJFINSV.NS", "Bajaj Finserv Limited", "NSE", "Stocks", "Finance", "bajaj finserv,allianz", 1648.30, 0.25),
-    ("HCLTECH.NS", "HCL Technologies Limited", "NSE", "Stocks", "IT", "hcl tech", 1864.50, 1.11),
-    ("MARUTI.NS", "Maruti Suzuki India Limited", "NSE", "Stocks", "Automobile", "maruti,suzuki,swift,baleno,brezza,grand vitara,nexa,arena", 11420.00, 0.68),
-    ("M&M.NS", "Mahindra & Mahindra Limited", "NSE", "Stocks", "Automobile", "mahindra,scorpio,thar,xuv700,bolero", 2985.40, 1.38),
-    ("SUNPHARMA.NS", "Sun Pharmaceutical Industries Limited", "NSE", "Stocks", "Pharma", "sun pharma,revital,volini", 1814.25, 0.59),
-    ("CIPLA.NS", "Cipla Limited", "NSE", "Stocks", "Pharma", "cipla,nicotex,asthalin", 1502.70, -0.22),
-    ("DRREDDY.NS", "Dr. Reddy's Laboratories Limited", "NSE", "Stocks", "Pharma", "dr reddy,nise,omez", 1228.50, 0.31),
-    ("ADANIENT.NS", "Adani Enterprises Limited", "NSE", "Stocks", "Conglomerate", "adani enterprises", 2480.00, -1.35),
-    ("ADANIPORTS.NS", "Adani Ports and SEZ Limited", "NSE", "Stocks", "Logistics", "adani ports,mundra", 1246.80, 0.93),
-    ("KOTAKBANK.NS", "Kotak Mahindra Bank Limited", "NSE", "Stocks", "Banking", "kotak,811,kotak mahindra", 1784.20, 0.48),
-    ("AXISBANK.NS", "Axis Bank Limited", "NSE", "Stocks", "Banking", "axis bank,freecharge", 1168.40, -0.57),
-    ("INDIGO.NS", "InterGlobe Aviation Limited", "NSE", "Stocks", "Aviation", "indigo,6e,interglobe", 4345.00, 1.62),
-    ("HAL.NS", "Hindustan Aeronautics Limited", "NSE", "Stocks", "Defence", "hal,tejas,prachand", 4280.60, 2.18),
-    ("BEL.NS", "Bharat Electronics Limited", "NSE", "Stocks", "Defence", "bel,bharat electronics", 304.25, 1.84),
-    ("NTPC.NS", "NTPC Limited", "NSE", "Stocks", "Power", "ntpc", 374.80, 0.43),
-    ("POWERGRID.NS", "Power Grid Corporation of India", "NSE", "Stocks", "Power", "powergrid,power grid", 328.45, -0.15),
-    ("COALINDIA.NS", "Coal India Limited", "NSE", "Stocks", "Mining", "coal india", 418.90, 0.64),
-    ("TATASTEEL.NS", "Tata Steel Limited", "NSE", "Stocks", "Metals", "tata steel,tiscon", 148.35, -0.74),
-    ("JSWSTEEL.NS", "JSW Steel Limited", "NSE", "Stocks", "Metals", "jsw steel", 968.20, 0.52),
-    ("WIPRO.NS", "Wipro Limited", "NSE", "Stocks", "IT", "wipro,santoor", 574.60, 0.38),
-    ("JIOFIN.NS", "Jio Financial Services Limited", "NSE", "Stocks", "Finance", "jio financial,jfs,blackrock jio", 332.40, 1.15),
-    ("TATAPOWER.NS", "Tata Power Company Limited", "NSE", "Stocks", "Power", "tata power,ez charge", 428.70, 0.96),
-    ("TATAELXSI.NS", "Tata Elxsi Limited", "NSE", "Stocks", "IT", "tata elxsi", 6740.00, 0.72),
-    ("TATACHEM.NS", "Tata Chemicals Limited", "NSE", "Stocks", "Chemicals", "tata chemicals,tata salt", 1042.30, 0.41),
-    ("TATACOMM.NS", "Tata Communications Limited", "NSE", "Stocks", "Telecom", "tata communications,vsnl", 1785.60, 0.95),
-    ("TATAINVEST.NS", "Tata Investment Corporation Limited", "NSE", "Stocks", "Finance", "tata investment", 6520.00, 1.32),
-    ("TATATECH.NS", "Tata Technologies Limited", "NSE", "Stocks", "IT", "tata technologies,tata tech", 924.80, 1.04),
-    ("INDHOTEL.NS", "The Indian Hotels Company Limited", "NSE", "Stocks", "Hospitality", "taj hotels,ginger hotels,vivanta,tata hotels", 792.40, 1.48),
-    ("IRCTC.NS", "Indian Railway Catering & Tourism Corp", "NSE", "Stocks", "Travel", "irctc,rail neer", 832.15, -0.49),
-    ("RVNL.NS", "Rail Vikas Nigam Limited", "NSE", "Stocks", "Infrastructure", "rvnl", 456.80, 1.76),
-    ("SUZLON.NS", "Suzlon Energy Limited", "NSE", "Stocks", "Renewables", "suzlon,wind", 64.85, 2.41),
-    ("DLF.NS", "DLF Limited", "NSE", "Stocks", "Real Estate", "dlf,cyberhub", 842.30, 0.87),
-    ("HAVELLS.NS", "Havells India Limited", "NSE", "Stocks", "Consumer Durables", "havells,lloyd,crabtree", 1684.50, 0.44),
-    ("VOLTAS.NS", "Voltas Limited", "NSE", "Stocks", "Consumer Durables", "voltas,beko,ac", 1742.10, 1.05),
-    ("DIXON.NS", "Dixon Technologies (India) Limited", "NSE", "Stocks", "Electronics", "dixon", 15640.00, 2.12),
-    ("TCS.BO", "Tata Consultancy Services Limited (BSE)", "BSE", "Stocks", "IT", "tata consultancy,bse", 2571.80, 0.81),
-    ("RELIANCE.BO", "Reliance Industries Limited (BSE)", "BSE", "Stocks", "Energy", "ril,jio,bse", 1284.10, 1.14),
+    ("RELIANCE.NS", "Reliance Industries Limited", "NSE", "Stocks", "Energy", "ril,jio,jiomart,trends,hamleys,mukesh ambani", None, None),
+    ("TCS.NS", "Tata Consultancy Services Limited", "NSE", "Stocks", "IT", "tata consultancy,software,tcs ion", None, None),
+    ("HDFCBANK.NS", "HDFC Bank Limited", "NSE", "Stocks", "Banking", "hdfc bank,payzapp,millennia", None, None),
+    ("ICICIBANK.NS", "ICICI Bank Limited", "NSE", "Stocks", "Banking", "icici bank,imobile", None, None),
+    ("BHARTIARTL.NS", "Bharti Airtel Limited", "NSE", "Stocks", "Telecom", "airtel,wynk,xstream,bharti telecom", None, None),
+    ("INFY.NS", "Infosys Limited", "NSE", "Stocks", "IT", "infosys,infy,finacle,edgeverve", None, None),
+    ("SBIN.NS", "State Bank of India", "NSE", "Stocks", "Banking", "sbi,yono,state bank india", None, None),
+    ("ITC.NS", "ITC Limited", "NSE", "Stocks", "FMCG", "aashirvaad,sunfeast,yippee,classmate,fiama,vivel,bingo,savlon,gold flake", None, None),
+    ("NESTLEIND.NS", "Nestle India Limited", "NSE", "Stocks", "FMCG", "maggi,nescafe,kitkat,munch,milkybar,cerelac,lactogen,everyday", None, None),
+    ("HINDUNILVR.NS", "Hindustan Unilever Limited", "NSE", "Stocks", "FMCG", "hul,dove,surf excel,lifebuoy,lux,lakme,kissan,knorr,brook bond,taj mahal,rin,vim", None, None),
+    ("TITAN.NS", "Titan Company Limited", "NSE", "Stocks", "Consumer", "tanishq,fastrack,sonata,caratlane,mia,eyecare,skinn", None, None),
+    ("TMPV.NS", "Tata Motors Passenger Vehicles Limited", "NSE", "Stocks", "Automobile", "tata motors,nexon,harrier,safari,punch,tiago,jaguar,land rover,jlr", None, None),
+    ("TMCV.NS", "Tata Motors Commercial Vehicles Limited", "NSE", "Stocks", "Automobile", "tata motors,tata cv,ace,prima", None, None),
+    ("EICHERMOT.NS", "Eicher Motors Limited", "NSE", "Stocks", "Automobile", "royal enfield,bullet,classic 350,himalayan,hunter", None, None),
+    ("BAJAJ-AUTO.NS", "Bajaj Auto Limited", "NSE", "Stocks", "Automobile", "pulsar,chetak,dominar,ktm,triumph", None, None),
+    ("TRENT.NS", "Trent Limited", "NSE", "Stocks", "Retail", "zudio,westside,star bazaar,zara india", None, None),
+    ("ETERNAL.NS", "Eternal Limited (Zomato)", "NSE", "Stocks", "Consumer Tech", "eternal,zomato,blinkit,hyperpure,district", None, None),
+    ("PIDILITIND.NS", "Pidilite Industries Limited", "NSE", "Stocks", "Chemicals", "fevicol,fevikwik,dr fixit,m-seal,fevicryl", None, None),
+    ("ASIANPAINT.NS", "Asian Paints Limited", "NSE", "Stocks", "Paints", "asian paints,royale,apex,tractor emulsion", None, None),
+    ("BRITANNIA.NS", "Britannia Industries Limited", "NSE", "Stocks", "FMCG", "good day,marie gold,bourbon,little hearts,jim jam,milk bikis", None, None),
+    ("MARICO.NS", "Marico Limited", "NSE", "Stocks", "FMCG", "parachute,saffola,livon,set wet,beardo", None, None),
+    ("COLPAL.NS", "Colgate-Palmolive (India) Limited", "NSE", "Stocks", "FMCG", "colgate,palmolive,maxfresh", None, None),
+    ("DABUR.NS", "Dabur India Limited", "NSE", "Stocks", "FMCG", "chyawanprash,real juice,vatika,hajmola,odonil,red paste", None, None),
+    ("VBL.NS", "Varun Beverages Limited", "NSE", "Stocks", "Beverages", "pepsi,mountain dew,sting,tropicana,mirinda,aquafina,7up", None, None),
+    ("TATACONSUM.NS", "Tata Consumer Products Limited", "NSE", "Stocks", "FMCG", "tata tea,tata salt,tetley,starbucks india,himalayan water,sampann", None, None),
+    ("JUBLFOOD.NS", "Jubilant FoodWorks Limited", "NSE", "Stocks", "Consumer", "dominos,dunkin,popeyes", None, None),
+    ("PAGEIND.NS", "Page Industries Limited", "NSE", "Stocks", "Apparel", "jockey,speedo", None, None),
+    ("DMART.NS", "Avenue Supermarts Limited", "NSE", "Stocks", "Retail", "dmart,d-mart,avenue supermarts", None, None),
+    ("NYKAA.NS", "FSN E-Commerce Ventures Limited", "NSE", "Stocks", "Retail", "nykaa,nykaa fashion,dot & key", None, None),
+    ("PAYTM.NS", "One 97 Communications Limited", "NSE", "Stocks", "Fintech", "paytm,one97", None, None),
+    ("POLICYBZR.NS", "PB Fintech Limited", "NSE", "Stocks", "Fintech", "policybazaar,paisabazaar", None, None),
+    ("NAUKRI.NS", "Info Edge (India) Limited", "NSE", "Stocks", "Consumer Tech", "naukri,99acres,jeevansathi,shiksha", None, None),
+    ("LT.NS", "Larsen & Toubro Limited", "NSE", "Stocks", "Infrastructure", "l&t,larsen toubro", None, None),
+    ("BAJFINANCE.NS", "Bajaj Finance Limited", "NSE", "Stocks", "Finance", "bajaj finance,bajaj emi", None, None),
+    ("BAJAJFINSV.NS", "Bajaj Finserv Limited", "NSE", "Stocks", "Finance", "bajaj finserv,allianz", None, None),
+    ("HCLTECH.NS", "HCL Technologies Limited", "NSE", "Stocks", "IT", "hcl tech", None, None),
+    ("MARUTI.NS", "Maruti Suzuki India Limited", "NSE", "Stocks", "Automobile", "maruti,suzuki,swift,baleno,brezza,grand vitara,nexa,arena", None, None),
+    ("M&M.NS", "Mahindra & Mahindra Limited", "NSE", "Stocks", "Automobile", "mahindra,scorpio,thar,xuv700,bolero", None, None),
+    ("SUNPHARMA.NS", "Sun Pharmaceutical Industries Limited", "NSE", "Stocks", "Pharma", "sun pharma,revital,volini", None, None),
+    ("CIPLA.NS", "Cipla Limited", "NSE", "Stocks", "Pharma", "cipla,nicotex,asthalin", None, None),
+    ("DRREDDY.NS", "Dr. Reddy's Laboratories Limited", "NSE", "Stocks", "Pharma", "dr reddy,nise,omez", None, None),
+    ("ADANIENT.NS", "Adani Enterprises Limited", "NSE", "Stocks", "Conglomerate", "adani enterprises", None, None),
+    ("ADANIPORTS.NS", "Adani Ports and SEZ Limited", "NSE", "Stocks", "Logistics", "adani ports,mundra", None, None),
+    ("KOTAKBANK.NS", "Kotak Mahindra Bank Limited", "NSE", "Stocks", "Banking", "kotak,811,kotak mahindra", None, None),
+    ("AXISBANK.NS", "Axis Bank Limited", "NSE", "Stocks", "Banking", "axis bank,freecharge", None, None),
+    ("INDIGO.NS", "InterGlobe Aviation Limited", "NSE", "Stocks", "Aviation", "indigo,6e,interglobe", None, None),
+    ("HAL.NS", "Hindustan Aeronautics Limited", "NSE", "Stocks", "Defence", "hal,tejas,prachand", None, None),
+    ("BEL.NS", "Bharat Electronics Limited", "NSE", "Stocks", "Defence", "bel,bharat electronics", None, None),
+    ("NTPC.NS", "NTPC Limited", "NSE", "Stocks", "Power", "ntpc", None, None),
+    ("POWERGRID.NS", "Power Grid Corporation of India", "NSE", "Stocks", "Power", "powergrid,power grid", None, None),
+    ("COALINDIA.NS", "Coal India Limited", "NSE", "Stocks", "Mining", "coal india", None, None),
+    ("TATASTEEL.NS", "Tata Steel Limited", "NSE", "Stocks", "Metals", "tata steel,tiscon", None, None),
+    ("JSWSTEEL.NS", "JSW Steel Limited", "NSE", "Stocks", "Metals", "jsw steel", None, None),
+    ("WIPRO.NS", "Wipro Limited", "NSE", "Stocks", "IT", "wipro,santoor", None, None),
+    ("JIOFIN.NS", "Jio Financial Services Limited", "NSE", "Stocks", "Finance", "jio financial,jfs,blackrock jio", None, None),
+    ("TATAPOWER.NS", "Tata Power Company Limited", "NSE", "Stocks", "Power", "tata power,ez charge", None, None),
+    ("TATAELXSI.NS", "Tata Elxsi Limited", "NSE", "Stocks", "IT", "tata elxsi", None, None),
+    ("TATACHEM.NS", "Tata Chemicals Limited", "NSE", "Stocks", "Chemicals", "tata chemicals,tata salt", None, None),
+    ("TATACOMM.NS", "Tata Communications Limited", "NSE", "Stocks", "Telecom", "tata communications,vsnl", None, None),
+    ("TATAINVEST.NS", "Tata Investment Corporation Limited", "NSE", "Stocks", "Finance", "tata investment", None, None),
+    ("TATATECH.NS", "Tata Technologies Limited", "NSE", "Stocks", "IT", "tata technologies,tata tech", None, None),
+    ("INDHOTEL.NS", "The Indian Hotels Company Limited", "NSE", "Stocks", "Hospitality", "taj hotels,ginger hotels,vivanta,tata hotels", None, None),
+    ("IRCTC.NS", "Indian Railway Catering & Tourism Corp", "NSE", "Stocks", "Travel", "irctc,rail neer", None, None),
+    ("RVNL.NS", "Rail Vikas Nigam Limited", "NSE", "Stocks", "Infrastructure", "rvnl", None, None),
+    ("SUZLON.NS", "Suzlon Energy Limited", "NSE", "Stocks", "Renewables", "suzlon,wind", None, None),
+    ("DLF.NS", "DLF Limited", "NSE", "Stocks", "Real Estate", "dlf,cyberhub", None, None),
+    ("HAVELLS.NS", "Havells India Limited", "NSE", "Stocks", "Consumer Durables", "havells,lloyd,crabtree", None, None),
+    ("VOLTAS.NS", "Voltas Limited", "NSE", "Stocks", "Consumer Durables", "voltas,beko,ac", None, None),
+    ("DIXON.NS", "Dixon Technologies (India) Limited", "NSE", "Stocks", "Electronics", "dixon", None, None),
+    ("TCS.BO", "Tata Consultancy Services Limited (BSE)", "BSE", "Stocks", "IT", "tata consultancy,bse", None, None),
+    ("RELIANCE.BO", "Reliance Industries Limited (BSE)", "BSE", "Stocks", "Energy", "ril,jio,bse", None, None),
 
     # Indices
-    ("^NSEI", "NIFTY 50 Index", "NSE", "Indices", "Benchmark", "nifty,nifty 50,nse index", 24188.65, 0.68),
-    ("^BSESN", "BSE SENSEX Index", "BSE", "Indices", "Benchmark", "sensex,bse 30,bse index", 79842.10, 0.62),
-    ("^NSEBANK", "NIFTY Bank Index", "NSE", "Indices", "Banking Index", "banknifty,nifty bank", 52140.30, 0.94),
-    ("^CNXIT", "NIFTY IT Index", "NSE", "Indices", "IT Index", "nifty it,cnxit", 43280.15, -0.31),
-    ("^CNXMIDCAP", "NIFTY Midcap 100 Index", "NSE", "Indices", "Midcap Index", "nifty midcap,midcap 100", 56410.80, 1.12),
-    ("^INDIAVIX", "India VIX Volatility Index", "NSE", "Indices", "Volatility", "vix,india vix,volatility", 13.84, -3.42),
+    ("^NSEI", "NIFTY 50 Index", "NSE", "Indices", "Benchmark", "nifty,nifty 50,nse index", None, None),
+    ("^BSESN", "BSE SENSEX Index", "BSE", "Indices", "Benchmark", "sensex,bse 30,bse index", None, None),
+    ("^NSEBANK", "NIFTY Bank Index", "NSE", "Indices", "Banking Index", "banknifty,nifty bank", None, None),
+    ("^CNXIT", "NIFTY IT Index", "NSE", "Indices", "IT Index", "nifty it,cnxit", None, None),
+    ("^CNXMIDCAP", "NIFTY Midcap 100 Index", "NSE", "Indices", "Midcap Index", "nifty midcap,midcap 100", None, None),
+    ("^INDIAVIX", "India VIX Volatility Index", "NSE", "Indices", "Volatility", "vix,india vix,volatility", None, None),
 
     # ETFs
-    ("NIFTYBEES.NS", "Nippon India ETF Nifty 50 BeES", "NSE", "ETFs", "Index ETF", "niftybees,nifty etf,nippon nifty", 268.45, 0.66),
-    ("BANKBEES.NS", "Nippon India ETF Bank BeES", "NSE", "ETFs", "Banking ETF", "bankbees,banknifty etf", 532.10, 0.91),
-    ("GOLDBEES.NS", "Nippon India ETF Gold BeES", "NSE", "ETFs", "Commodity ETF", "goldbees,gold etf,sovereign gold", 64.18, 0.44),
-    ("SILVERBEES.NS", "Nippon India Silver ETF", "NSE", "ETFs", "Commodity ETF", "silverbees,silver etf", 89.72, -0.38),
-    ("JUNIORBEES.NS", "Nippon India ETF Nifty Next 50 Junior BeES", "NSE", "ETFs", "Index ETF", "juniorbees,nifty next 50 etf", 748.90, 0.88),
-    ("ITBEES.NS", "Nippon India ETF Nifty IT", "NSE", "ETFs", "Sector ETF", "itbees,it etf", 45.12, -0.29),
-    ("LIQUIDBEES.NS", "Nippon India ETF Liquid BeES", "NSE", "ETFs", "Liquid ETF", "liquidbees,cash etf,margin pledge", 1000.01, 0.01),
-    ("CPSEETF.NS", "CPSE Exchange Traded Fund", "NSE", "ETFs", "PSU ETF", "cpse etf,psu etf", 92.40, 1.07),
+    ("NIFTYBEES.NS", "Nippon India ETF Nifty 50 BeES", "NSE", "ETFs", "Index ETF", "niftybees,nifty etf,nippon nifty", None, None),
+    ("BANKBEES.NS", "Nippon India ETF Bank BeES", "NSE", "ETFs", "Banking ETF", "bankbees,banknifty etf", None, None),
+    ("GOLDBEES.NS", "Nippon India ETF Gold BeES", "NSE", "ETFs", "Commodity ETF", "goldbees,gold etf,sovereign gold", None, None),
+    ("SILVERBEES.NS", "Nippon India Silver ETF", "NSE", "ETFs", "Commodity ETF", "silverbees,silver etf", None, None),
+    ("JUNIORBEES.NS", "Nippon India ETF Nifty Next 50 Junior BeES", "NSE", "ETFs", "Index ETF", "juniorbees,nifty next 50 etf", None, None),
+    ("ITBEES.NS", "Nippon India ETF Nifty IT", "NSE", "ETFs", "Sector ETF", "itbees,it etf", None, None),
+    ("LIQUIDBEES.NS", "Nippon India ETF Liquid BeES", "NSE", "ETFs", "Liquid ETF", "liquidbees,cash etf,margin pledge", None, None),
+    ("CPSEETF.NS", "CPSE Exchange Traded Fund", "NSE", "ETFs", "PSU ETF", "cpse etf,psu etf", None, None),
 
     # F&O
-    ("NIFTY-FUT.NFO", "NIFTY 50 Current Month Futures", "NSE", "F&O", "Index Futures", "nifty fut,nifty futures,fno", 24235.00, 0.72),
-    ("BANKNIFTY-FUT.NFO", "BANKNIFTY Current Month Futures", "NSE", "F&O", "Index Futures", "banknifty fut,bank nifty futures,fno", 52280.50, 0.98),
-    ("NIFTY-24200CE.NFO", "NIFTY 24200 Call Option (Weekly)", "NSE", "F&O", "Index Options", "nifty ce,24200 call,nifty option", 184.25, 18.40),
-    ("BANKNIFTY-52000PE.NFO", "BANKNIFTY 52000 Put Option (Weekly)", "NSE", "F&O", "Index Options", "banknifty pe,52000 put,banknifty option", 212.60, -14.20),
-    ("RELIANCE-FUT.NFO", "Reliance Industries Stock Futures", "NSE", "F&O", "Stock Futures", "reliance fut,ril futures,jio fno", 1291.40, 1.21),
-    ("TCS-FUT.NFO", "TCS Current Month Stock Futures", "NSE", "F&O", "Stock Futures", "tcs fut,tcs futures", 2584.00, 0.88),
-    ("HDFCBANK-FUT.NFO", "HDFC Bank Stock Futures", "NSE", "F&O", "Stock Futures", "hdfcbank fut,hdfc futures", 1751.20, 0.65),
+    ("NIFTY-FUT.NFO", "NIFTY 50 Current Month Futures", "NSE", "F&O", "Index Futures", "nifty fut,nifty futures,fno", None, None),
+    ("BANKNIFTY-FUT.NFO", "BANKNIFTY Current Month Futures", "NSE", "F&O", "Index Futures", "banknifty fut,bank nifty futures,fno", None, None),
+    ("NIFTY-24200CE.NFO", "NIFTY 24200 Call Option (Weekly)", "NSE", "F&O", "Index Options", "nifty ce,24200 call,nifty option", None, None),
+    ("BANKNIFTY-52000PE.NFO", "BANKNIFTY 52000 Put Option (Weekly)", "NSE", "F&O", "Index Options", "banknifty pe,52000 put,banknifty option", None, None),
+    ("RELIANCE-FUT.NFO", "Reliance Industries Stock Futures", "NSE", "F&O", "Stock Futures", "reliance fut,ril futures,jio fno", None, None),
+    ("TCS-FUT.NFO", "TCS Current Month Stock Futures", "NSE", "F&O", "Stock Futures", "tcs fut,tcs futures", None, None),
+    ("HDFCBANK-FUT.NFO", "HDFC Bank Stock Futures", "NSE", "F&O", "Stock Futures", "hdfcbank fut,hdfc futures", None, None),
 
     # Mutual Funds
-    ("PPFAS-FLEXI.MF", "Parag Parikh Flexi Cap Fund Direct Growth", "NSE", "Mutual Funds", "Flexi Cap", "parag parikh,ppfas,flexi cap", 86.42, 0.54),
-    ("HDFC-MIDCAP.MF", "HDFC Mid-Cap Opportunities Fund Direct Growth", "NSE", "Mutual Funds", "Mid Cap", "hdfc midcap,mid cap opportunities", 198.35, 0.89),
-    ("SBI-SMALLCAP.MF", "SBI Small Cap Fund Direct Growth", "NSE", "Mutual Funds", "Small Cap", "sbi small cap,sbi mf", 186.14, 1.02),
-    ("NIPPON-SMALL.MF", "Nippon India Small Cap Fund Direct Growth", "NSE", "Mutual Funds", "Small Cap", "nippon small cap,nippon mf", 179.68, 1.18),
-    ("QUANT-SMALL.MF", "Quant Small Cap Fund Direct Growth", "NSE", "Mutual Funds", "Small Cap", "quant small cap,quant mf", 274.50, -0.64),
-    ("UTI-NIFTY50.MF", "UTI Nifty 50 Index Fund Direct Growth", "NSE", "Mutual Funds", "Index Fund", "uti nifty,nifty index fund", 168.92, 0.67),
-    ("MIRAE-LARGECAP.MF", "Mirae Asset Large Cap Fund Direct Growth", "NSE", "Mutual Funds", "Large Cap", "mirae asset,large cap mf", 114.28, 0.49),
+    ("PPFAS-FLEXI.MF", "Parag Parikh Flexi Cap Fund Direct Growth", "NSE", "Mutual Funds", "Flexi Cap", "parag parikh,ppfas,flexi cap", None, None),
+    ("HDFC-MIDCAP.MF", "HDFC Mid-Cap Opportunities Fund Direct Growth", "NSE", "Mutual Funds", "Mid Cap", "hdfc midcap,mid cap opportunities", None, None),
+    ("SBI-SMALLCAP.MF", "SBI Small Cap Fund Direct Growth", "NSE", "Mutual Funds", "Small Cap", "sbi small cap,sbi mf", None, None),
+    ("NIPPON-SMALL.MF", "Nippon India Small Cap Fund Direct Growth", "NSE", "Mutual Funds", "Small Cap", "nippon small cap,nippon mf", None, None),
+    ("QUANT-SMALL.MF", "Quant Small Cap Fund Direct Growth", "NSE", "Mutual Funds", "Small Cap", "quant small cap,quant mf", None, None),
+    ("UTI-NIFTY50.MF", "UTI Nifty 50 Index Fund Direct Growth", "NSE", "Mutual Funds", "Index Fund", "uti nifty,nifty index fund", None, None),
+    ("MIRAE-LARGECAP.MF", "Mirae Asset Large Cap Fund Direct Growth", "NSE", "Mutual Funds", "Large Cap", "mirae asset,large cap mf", None, None),
 ]
 
 CATEGORIES = ("All", "Stocks", "F&O", "ETFs", "Mutual Funds", "Indices")
@@ -167,6 +170,9 @@ def _ensure_instruments_table(conn: sqlite3.Connection, db_key: str) -> None:
                 aliases TEXT NOT NULL DEFAULT '',
                 ref_price REAL,
                 ref_change_pct REAL,
+                dhan_security_id TEXT NOT NULL DEFAULT '',
+                dhan_segment TEXT NOT NULL DEFAULT '',
+                dhan_instrument TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'seed',
                 updated_at REAL NOT NULL
             );
@@ -179,10 +185,15 @@ def _ensure_instruments_table(conn: sqlite3.Connection, db_key: str) -> None:
             ("category", "TEXT NOT NULL DEFAULT 'Stocks'"),
             ("ref_price", "REAL"),
             ("ref_change_pct", "REAL"),
+            ("dhan_security_id", "TEXT NOT NULL DEFAULT ''"),
+            ("dhan_segment", "TEXT NOT NULL DEFAULT ''"),
+            ("dhan_instrument", "TEXT NOT NULL DEFAULT ''"),
         ]:
             if col_name not in cols:
                 conn.execute(f"ALTER TABLE instruments ADD COLUMN {col_name} {col_def}")
 
+        conn.execute("DELETE FROM instruments WHERE symbol IN ('ZOMATO.NS', 'TATAMOTORS.NS')")
+        conn.execute("UPDATE instruments SET ref_price = NULL, ref_change_pct = NULL WHERE source = 'seed'")
         now = time.time()
         conn.executemany(
             """
@@ -191,11 +202,10 @@ def _ensure_instruments_table(conn: sqlite3.Connection, db_key: str) -> None:
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'seed', ?)
             ON CONFLICT(symbol) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE instruments.name END,
                 category = excluded.category,
                 sector = CASE WHEN excluded.sector != '' THEN excluded.sector ELSE instruments.sector END,
-                aliases = CASE WHEN excluded.aliases != '' THEN excluded.aliases ELSE instruments.aliases END,
-                ref_price = COALESCE(instruments.ref_price, excluded.ref_price),
-                ref_change_pct = COALESCE(instruments.ref_change_pct, excluded.ref_change_pct)
+                aliases = CASE WHEN excluded.aliases != '' THEN excluded.aliases ELSE instruments.aliases END
             """,
             [
                 (
@@ -288,22 +298,141 @@ def _fetch_csv_rows(url: str, ssl_verify: str = "auto") -> list[dict[str, str]]:
     return [{k.strip(): (v or "").strip() for k, v in row.items() if k} for row in reader]
 
 
+_INDEX_YAHOO_ALIASES = {
+    "NIFTY 50": "^NSEI",
+    "NIFTY": "^NSEI",
+    "SENSEX": "^BSESN",
+    "NIFTY BANK": "^NSEBANK",
+    "BANKNIFTY": "^NSEBANK",
+    "NIFTY IT": "^CNXIT",
+    "NIFTY MIDCAP 100": "^CNXMIDCAP",
+    "INDIA VIX": "^INDIAVIX",
+}
+
+
+def sync_dhan_scrip_master(
+    *,
+    force: bool = False,
+    ssl_verify: str = "auto",
+    db_path: Path | None = None,
+) -> int:
+    """Sync public DhanHQ v2 master scrip list (api-scrip-master.csv) into SQLite."""
+    db_key = str(db_path or "default")
+    if not force:
+        cached_flag, _ = cache_get("catalog", "dhan_master_v1", db_path=db_path)
+        if cached_flag:
+            return 0
+
+    try:
+        rows = _fetch_csv_rows(DHAN_SCRIP_MASTER_URL, ssl_verify=ssl_verify)
+    except Exception:
+        return 0
+
+    now = time.time()
+    records: list[tuple[str, str, str, str, str, str, str, str, str, float]] = []
+    seen: set[str] = set()
+
+    for row in rows:
+        exch = (row.get("SEM_EXM_EXCH_ID") or "").upper()
+        seg = (row.get("SEM_SEGMENT") or "").upper()
+        inst = (row.get("SEM_INSTRUMENT_NAME") or "").upper()
+        sec_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
+        trading_sym = (row.get("SEM_TRADING_SYMBOL") or "").strip().upper()
+        custom_sym = (row.get("SEM_CUSTOM_SYMBOL") or "").strip()
+        sym_name = (row.get("SM_SYMBOL_NAME") or "").strip()
+        series = (row.get("SEM_SERIES") or "").strip().upper()
+
+        if not sec_id or not trading_sym:
+            continue
+
+        symbol = ""
+        ticker = trading_sym
+        category = "Stocks"
+        dhan_seg = ""
+        dhan_inst = inst or "EQUITY"
+        display_name = sym_name or custom_sym or trading_sym
+
+        if exch == "NSE" and seg == "E" and series in {"EQ", "BE", "BZ", "SM", "ST"}:
+            symbol = f"{trading_sym}.NS"
+            dhan_seg = "NSE_EQ"
+            category = "ETFs" if "ETF" in display_name.upper() or "BEES" in trading_sym else "Stocks"
+        elif exch == "BSE" and seg == "E" and series in {"A", "B", "T", "X", "XT", "M", "MT"}:
+            symbol = f"{trading_sym}.BO"
+            dhan_seg = "BSE_EQ"
+        elif exch in {"NSE", "BSE"} and (seg == "I" or inst == "INDEX"):
+            yahoo_sym = _INDEX_YAHOO_ALIASES.get(trading_sym)
+            symbol = yahoo_sym or f"^DHAN_{exch}_{sec_id}"
+            category = "Indices"
+            dhan_seg = "IDX_I"
+            dhan_inst = "INDEX"
+        elif exch == "NSE" and seg == "D" and inst in {"FUTIDX", "FUTSTK"} and "NSETEST" not in trading_sym:
+            symbol = f"{trading_sym}.NFO"
+            category = "F&O"
+            dhan_seg = "NSE_FNO"
+            display_name = custom_sym or trading_sym
+        else:
+            continue
+
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        records.append(
+            (symbol, ticker, display_name, exch, category, sec_id, dhan_seg, dhan_inst, "dhan_master", now)
+        )
+
+    if not records:
+        return 0
+
+    conn = _connect(db_path)
+    try:
+        _ensure_instruments_table(conn, db_key)
+        with _INSTRUMENT_LOCK:
+            conn.executemany(
+                """
+                INSERT INTO instruments (
+                    symbol, ticker, name, exchange, category, dhan_security_id, dhan_segment, dhan_instrument, source, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    dhan_security_id = CASE WHEN excluded.dhan_security_id != '' THEN excluded.dhan_security_id ELSE instruments.dhan_security_id END,
+                    dhan_segment = CASE WHEN excluded.dhan_segment != '' THEN excluded.dhan_segment ELSE instruments.dhan_segment END,
+                    dhan_instrument = CASE WHEN excluded.dhan_instrument != '' THEN excluded.dhan_instrument ELSE instruments.dhan_instrument END,
+                    updated_at = excluded.updated_at
+                """,
+                records,
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+    cache_set(
+        "catalog",
+        "dhan_master_v1",
+        {"count": len(records), "synced_at": int(now)},
+        ttl_seconds=7 * 24 * 60 * 60,
+        db_path=db_path,
+    )
+    return len(records)
+
+
 def sync_nse_master_catalog(
     *,
     force: bool = False,
     ssl_verify: str = "auto",
     db_path: Path | None = None,
 ) -> int:
-    """Download official NSE equity + ETF master lists into SQLite instruments (7-day TTL)."""
+    """Sync official NSE equity/ETF lists and DhanHQ public scrip master into SQLite (7-day TTL)."""
     db_key = str(db_path or "default")
     if not force and db_key in _CATALOG_SYNCED_PATHS:
         return 0
+
+    dhan_count = sync_dhan_scrip_master(force=force, ssl_verify=ssl_verify, db_path=db_path)
 
     if not force:
         cached_flag, _ = cache_get("catalog", "nse_master_v1", db_path=db_path)
         if cached_flag:
             _CATALOG_SYNCED_PATHS.add(db_key)
-            return 0
+            return dhan_count
 
     rows_to_insert: list[tuple[str, str, str, str, str, str, str, float]] = []
     now = time.time()
@@ -368,47 +497,80 @@ def _load_instruments(db_path: Path | None = None) -> list[dict[str, Any]]:
         _ensure_instruments_table(conn, str(db_path or "default"))
         rows = conn.execute(
             """
-            SELECT symbol, ticker, name, exchange, category, sector, aliases, ref_price, ref_change_pct, source
+            SELECT symbol, ticker, name, exchange, category, sector, aliases,
+                   ref_price, ref_change_pct, dhan_security_id, dhan_segment, dhan_instrument, source
             FROM instruments
             ORDER BY ticker ASC
             """
         ).fetchall()
 
-        # Enrich with latest analyzed price/change from SQLite analysis cache if available
-        cached_prices: dict[str, tuple[float, float | None]] = {}
+        # Enrich ONLY with fresh cached quotes/analyses from SQLite (never stale seed prices)
+        now = time.time()
+        live_prices: dict[str, tuple[float, float | None]] = {}
         try:
             cache_rows = conn.execute(
                 """
-                SELECT value_json FROM kv_cache
-                WHERE namespace = 'analysis' AND expires_at > ?
+                SELECT namespace, cache_key, value_json FROM kv_cache
+                WHERE namespace IN ('analysis', 'quote') AND expires_at > ?
                 """,
-                (time.time(),),
+                (now,),
             ).fetchall()
             for crow in cache_rows:
+                ns = crow["namespace"]
                 payload = json.loads(crow["value_json"])
-                sym = payload.get("symbol")
-                price = payload.get("current_price")
-                candles = (payload.get("timeframe_charts") or {}).get("daily", {}).get("candles") or []
-                chg_pct = None
-                if len(candles) >= 2 and candles[-2].get("close") and price:
-                    prev = float(candles[-2]["close"])
-                    if prev:
-                        chg_pct = round(((float(price) / prev) - 1) * 100, 2)
-                if sym and price is not None:
-                    cached_prices[sym] = (float(price), chg_pct)
+                if ns == "quote":
+                    sym = str(crow["cache_key"] or "").upper()
+                    price = payload.get("price")
+                    chg_pct = payload.get("change_pct")
+                    if sym and price is not None:
+                        live_prices[sym] = (float(price), float(chg_pct) if chg_pct is not None else None)
+                else:
+                    sym = str(payload.get("symbol") or "").upper()
+                    price = payload.get("current_price")
+                    candles = (payload.get("timeframe_charts") or {}).get("daily", {}).get("candles") or []
+                    chg_pct = None
+                    if len(candles) >= 2 and candles[-2].get("close") and price:
+                        prev = float(candles[-2]["close"])
+                        if prev:
+                            chg_pct = round(((float(price) / prev) - 1) * 100, 2)
+                    if sym and price is not None and sym not in live_prices:
+                        live_prices[sym] = (float(price), chg_pct)
         except Exception:
             pass
 
         result = []
         for row in rows:
             item = dict(row)
-            if item["symbol"] in cached_prices:
-                live_p, live_chg = cached_prices[item["symbol"]]
+            sym_upper = str(item["symbol"] or "").upper()
+            if sym_upper in live_prices:
+                live_p, live_chg = live_prices[sym_upper]
                 item["ref_price"] = live_p
-                if live_chg is not None:
-                    item["ref_change_pct"] = live_chg
+                item["ref_change_pct"] = live_chg
+                item["price_live"] = True
+            else:
+                item["ref_price"] = None
+                item["ref_change_pct"] = None
+                item["price_live"] = False
             result.append(item)
         return result
+    finally:
+        conn.close()
+
+
+def get_instrument_meta(symbol: str, db_path: Path | None = None) -> dict[str, str] | None:
+    """Lookup Dhan security ID, segment, and instrument type for a symbol."""
+    conn = _connect(db_path)
+    try:
+        _ensure_instruments_table(conn, str(db_path or "default"))
+        row = conn.execute(
+            """
+            SELECT symbol, dhan_security_id, dhan_segment, dhan_instrument
+            FROM instruments
+            WHERE symbol = ?
+            """,
+            (symbol.strip().upper(),),
+        ).fetchone()
+        return dict(row) if row else None
     finally:
         conn.close()
 
@@ -553,7 +715,7 @@ def score_instrument(query: str, inst: dict[str, Any]) -> tuple[float, str, str 
 
 
 def _fetch_live_quote(symbol: str, ssl_verify: str = "auto", db_path: Path | None = None) -> tuple[float | None, float | None]:
-    """Fetch regularMarketPrice and regularMarketChangePercent via Yahoo v8 chart (5m SQLite TTL)."""
+    """Fetch regularMarketPrice and 1D % change via Yahoo v8 chart (2m SQLite TTL)."""
     cache_key = symbol.upper()
     cached, _ = cache_get("quote", cache_key, db_path=db_path)
     if isinstance(cached, dict) and cached.get("price") is not None:
@@ -568,9 +730,9 @@ def _fetch_live_quote(symbol: str, ssl_verify: str = "auto", db_path: Path | Non
         try:
             resp = requests.get(
                 url,
-                params={"range": "2d", "interval": "1d"},
+                params={"range": "5d", "interval": "1d"},
                 headers=_NSE_HEADERS,
-                timeout=2.5,
+                timeout=3.0,
                 verify=verify,
             )
         except requests.exceptions.SSLError:
@@ -579,23 +741,49 @@ def _fetch_live_quote(symbol: str, ssl_verify: str = "auto", db_path: Path | Non
             requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
             resp = requests.get(
                 url,
-                params={"range": "2d", "interval": "1d"},
+                params={"range": "5d", "interval": "1d"},
                 headers=_NSE_HEADERS,
-                timeout=2.5,
+                timeout=3.0,
                 verify=False,
             )
         resp.raise_for_status()
-        meta = (((resp.json().get("chart") or {}).get("result") or [{}])[0]).get("meta") or {}
+        res0 = ((resp.json().get("chart") or {}).get("result") or [{}])[0]
+        meta = res0.get("meta") or {}
         price = meta.get("regularMarketPrice")
         chg = meta.get("regularMarketChangePercent")
-        if chg is None and price is not None and meta.get("chartPreviousClose"):
-            prev = float(meta["chartPreviousClose"])
-            if prev:
-                chg = ((float(price) / prev) - 1.0) * 100.0
+
+        # Compute accurate 1D % change vs previous trading day's close
+        if chg is None and price is not None:
+            ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+            reg_time = meta.get("regularMarketTime")
+            reg_date = (
+                dt.datetime.fromtimestamp(float(reg_time), tz=ist).date()
+                if reg_time
+                else None
+            )
+            timestamps = res0.get("timestamp") or []
+            closes = (((res0.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+            prev_close = None
+            for idx in range(len(timestamps) - 1, -1, -1):
+                c_val = closes[idx] if idx < len(closes) else None
+                if c_val is None:
+                    continue
+                bar_date = dt.datetime.fromtimestamp(float(timestamps[idx]), tz=ist).date()
+                if reg_date is not None and bar_date >= reg_date:
+                    continue
+                prev_close = float(c_val)
+                break
+            if prev_close is None:
+                prev_close = meta.get("previousClose") or meta.get("chartPreviousClose")
+            if prev_close:
+                prev_f = float(prev_close)
+                if prev_f:
+                    chg = ((float(price) / prev_f) - 1.0) * 100.0
+
         if price is not None:
             price_f = round(float(price), 2)
             chg_f = round(float(chg), 2) if chg is not None else None
-            cache_set("quote", cache_key, {"price": price_f, "change_pct": chg_f}, ttl_seconds=300, db_path=db_path)
+            cache_set("quote", cache_key, {"price": price_f, "change_pct": chg_f, "source": "yahoo"}, ttl_seconds=120, db_path=db_path)
             return price_f, chg_f
     except Exception:
         pass
@@ -609,27 +797,43 @@ def enrich_search_quotes(
     max_items: int = 8,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Enrich top search rows with live Yahoo price and % change (cached 5m in SQLite)."""
+    """Enrich top search rows via DhanHQ v2 OHLC (if configured) or Yahoo v8 chart (2m TTL)."""
     targets = [
         item for item in results[:max_items]
-        if item.get("price") is None and (
+        if not item.get("price_live") or item.get("price") is None
+    ]
+    if not targets:
+        return results
+
+    dhan_quotes = fetch_dhan_ohlc_batch(targets, db_path=db_path)
+    for item in targets:
+        if item["symbol"] in dhan_quotes:
+            price, chg = dhan_quotes[item["symbol"]]
+            item["price"] = price
+            item["change_pct"] = chg
+            item["price_live"] = True
+
+    yahoo_targets = [
+        item for item in targets
+        if (not item.get("price_live") or item.get("price") is None) and (
             item["symbol"].endswith(".NS") or item["symbol"].endswith(".BO") or item["symbol"].startswith("^")
         )
     ]
-    if not targets:
+    if not yahoo_targets:
         return results
 
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = {
             executor.submit(_fetch_live_quote, item["symbol"], ssl_verify, db_path): item
-            for item in targets
+            for item in yahoo_targets
         }
         for future, item in futures.items():
             try:
-                price, chg = future.result(timeout=3.0)
+                price, chg = future.result(timeout=3.5)
                 if price is not None:
                     item["price"] = price
                     item["change_pct"] = chg
+                    item["price_live"] = True
             except Exception:
                 pass
     return results
@@ -661,11 +865,11 @@ def fuzzy_search_stocks(
         popular_order = [
             "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "NESTLEIND.NS",
             "^NSEI", "NIFTYBEES.NS", "NIFTY-FUT.NFO", "PPFAS-FLEXI.MF",
-            "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TATAMOTORS.NS",
+            "INFY.NS", "ICICIBANK.NS", "SBIN.NS", "TMPV.NS",
         ]
         rank_map = {sym: idx for idx, sym in enumerate(popular_order)}
         ordered = sorted(instruments, key=lambda i: (rank_map.get(i["symbol"], 999), i["ticker"]))
-        return [
+        popular_results = [
             {
                 "symbol": inst["symbol"],
                 "ticker": inst["ticker"],
@@ -675,6 +879,9 @@ def fuzzy_search_stocks(
                 "sector": inst["sector"],
                 "price": inst.get("ref_price"),
                 "change_pct": inst.get("ref_change_pct"),
+                "price_live": bool(inst.get("price_live")),
+                "dhan_security_id": inst.get("dhan_security_id") or "",
+                "dhan_segment": inst.get("dhan_segment") or "",
                 "score": 100.0,
                 "match_type": "popular",
                 "brand_match": None,
@@ -682,6 +889,9 @@ def fuzzy_search_stocks(
             }
             for inst in ordered[:limit]
         ]
+        if enrich_quotes and popular_results:
+            enrich_search_quotes(popular_results, ssl_verify=ssl_verify, max_items=8, db_path=db_path)
+        return popular_results
 
     scored: list[dict[str, Any]] = []
     seen_symbols: set[str] = set()
@@ -698,6 +908,9 @@ def fuzzy_search_stocks(
                     "sector": inst["sector"],
                     "price": inst.get("ref_price"),
                     "change_pct": inst.get("ref_change_pct"),
+                    "price_live": bool(inst.get("price_live")),
+                    "dhan_security_id": inst.get("dhan_security_id") or "",
+                    "dhan_segment": inst.get("dhan_segment") or "",
                     "score": score,
                     "match_type": match_type,
                     "brand_match": brand_match,

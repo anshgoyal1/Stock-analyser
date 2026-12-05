@@ -13,17 +13,73 @@ from urllib.parse import parse_qs, urlparse
 
 from cache_db import (
     clear_cache,
+    clear_dhan_credentials,
+    close_paper_trade,
     get_cache_stats,
     get_pinned_watchlist,
     get_recent_searches,
+    list_paper_trades,
+    paper_trade_stats,
+    record_paper_trade,
+    set_dhan_credentials,
     toggle_pinned_watchlist,
 )
-from stock_analyzer import analyze, build_watchlist, result_to_payload, yahoo_get_json
+from day_trade import DayTradeError, build_day_trade_plan, scan_daily_setups
+from dhan_client import get_dhan_status
+from stock_analyzer import (
+    DEFAULT_WATCHLIST_UNIVERSE,
+    analyze,
+    build_watchlist,
+    result_to_payload,
+    yahoo_get_json,
+)
 from stock_search import fuzzy_search_stocks, sync_nse_master_catalog
 
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static" if (ROOT / "static").is_dir() else ROOT
+
+# Only these top-level asset files are published over HTTP. Everything else in the
+# project folder (data/stock_cache.db, *.py sources, .cache/, charts/) stays private.
+PUBLIC_ASSETS = frozenset({"index.html", "app.js", "styles.css", "favicon.ico"})
+
+
+def float_query_param(
+    params: dict[str, list[str]],
+    name: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float = 1e9,
+) -> float:
+    """Parse a bounded numeric query parameter, raising ValueError for a 400 response."""
+    raw = (params.get(name) or [str(default)])[0].strip()
+    try:
+        value = float(raw.replace(",", ""))
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number.") from None
+    if not (minimum <= value <= maximum):
+        raise ValueError(f"{name} must be between {minimum:g} and {maximum:g}.")
+    return value
+
+
+def int_query_param(
+    params: dict[str, list[str]],
+    name: str,
+    default: int,
+    *,
+    minimum: int = 1,
+    maximum: int = 50,
+) -> int:
+    """Parse a bounded integer query parameter, raising ValueError for a 400 response."""
+    raw = (params.get(name) or [str(default)])[0].strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer.") from None
+    if value < minimum or value > maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}.")
+    return value
 
 
 class AnalyzerHandler(BaseHTTPRequestHandler):
@@ -34,8 +90,6 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -55,12 +109,63 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:
+        # No CORS headers are advertised, so cross-origin preflight fails by design.
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
+    @staticmethod
+    def is_loopback_host(host_header: str) -> bool:
+        """True only for Host values that name this machine (defeats DNS rebinding)."""
+        raw = (host_header or "").strip().lower()
+        if not raw:
+            return False
+        if raw.startswith("["):
+            end = raw.find("]")
+            if end == -1:
+                return False
+            host, rest = raw[1:end], raw[end + 1 :]
+            if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+                return False
+        elif raw.count(":") == 1:
+            host, port = raw.split(":", 1)
+            if not port.isdigit():
+                return False
+        else:
+            host = raw
+        if host in {"localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1"}:
+            return True
+        parts = host.split(".")
+        return (
+            len(parts) == 4
+            and parts[0] == "127"
+            and all(part.isdigit() and 0 <= int(part) <= 255 for part in parts[1:])
+        )
+
+    def origin_allowed(self) -> bool:
+        """Allow writes only from this server's own origin or from non-browser clients."""
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        parsed_origin = urlparse(origin)
+        if parsed_origin.scheme not in {"http", "https"} or not parsed_origin.netloc:
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        return bool(host) and parsed_origin.netloc.lower() == host
+
+    def require_local_write(self) -> bool:
+        """Gate every write on a loopback Host plus a matching Origin."""
+        if not self.is_loopback_host(self.headers.get("Host") or ""):
+            self.send_json({"error": "Requests must target a loopback host."}, 403)
+            return False
+        if not self.origin_allowed():
+            self.send_json({"error": "Cross-origin requests are not allowed."}, 403)
+            return False
+        return True
+
     def do_POST(self) -> None:
+        if not self.require_local_write():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/cache/clear":
             params = parse_qs(parsed.query)
@@ -87,15 +192,74 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             )
             self.send_json(res)
             return
+        if parsed.path == "/api/dhan/config":
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                self.send_json({"error": "Content-Type must be application/json."}, 415)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                body = {}
+            client_id = str(body.get("client_id") or "").strip()
+            access_token = str(body.get("access_token") or "").strip()
+            if not client_id or not access_token:
+                self.send_json({"error": "Both client_id and access_token are required."}, 400)
+                return
+            set_dhan_credentials(client_id, access_token)
+            self.send_json(get_dhan_status())
+            return
+        if parsed.path == "/api/dhan/sync":
+            synced = sync_nse_master_catalog(force=True)
+            self.send_json({"synced": synced, "stats": get_cache_stats(), "dhan": get_dhan_status()})
+            return
+        if parsed.path in {"/api/daytrade/paper", "/api/daytrade/paper/close"}:
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                self.send_json({"error": "Content-Type must be application/json."}, 415)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self.send_json({"error": "body must be valid JSON"}, 400)
+                return
+            try:
+                if parsed.path == "/api/daytrade/paper":
+                    trade = record_paper_trade(
+                        str(body.get("symbol") or ""),
+                        body.get("shares"),
+                        body.get("entry"),
+                        body.get("stop"),
+                        body.get("target"),
+                    )
+                    status = 201
+                else:
+                    trade = close_paper_trade(body.get("id"), body.get("exit_price"))
+                    status = 200
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            self.send_json({"trade": trade, "stats": paper_trade_stats()}, status)
+            return
         self.send_error(404)
 
     def do_DELETE(self) -> None:
+        if not self.require_local_write():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/cache":
             params = parse_qs(parsed.query)
             namespace = (params.get("namespace") or [None])[0]
             cleared = clear_cache(namespace=namespace)
             self.send_json({"cleared": cleared, "stats": get_cache_stats()})
+            return
+        if parsed.path == "/api/dhan/config":
+            clear_dhan_credentials()
+            self.send_json(get_dhan_status())
             return
         self.send_error(404)
 
@@ -133,8 +297,12 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/watchlist":
             params = parse_qs(parsed.query)
             ssl_verify = (params.get("ssl") or ["auto"])[0]
-            limit = int((params.get("limit") or ["8"])[0])
             force = (params.get("refresh") or ["0"])[0] == "1"
+            try:
+                limit = int_query_param(params, "limit", 8)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
 
             try:
                 payload = build_watchlist(
@@ -151,7 +319,11 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             params = parse_qs(parsed.query)
             query = (params.get("q") or [""])[0]
             category = (params.get("category") or ["All"])[0]
-            limit = int((params.get("limit") or ["8"])[0])
+            try:
+                limit = int_query_param(params, "limit", 8)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
             include_remote = (params.get("remote") or ["1"])[0] == "1"
             enrich_quotes = (params.get("quotes") or ["0"])[0] == "1"
             ssl_verify = (params.get("ssl") or ["auto"])[0]
@@ -173,21 +345,102 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/recent":
             params = parse_qs(parsed.query)
-            limit = int((params.get("limit") or ["8"])[0])
+            try:
+                limit = int_query_param(params, "limit", 8)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
             self.send_json({"recent": get_recent_searches(limit=limit)})
+            return
+
+        if parsed.path == "/api/daytrade/paper":
+            params = parse_qs(parsed.query)
+            try:
+                limit = int_query_param(params, "limit", 25, maximum=100)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            day = (params.get("day") or [None])[0]
+            self.send_json({
+                "trades": list_paper_trades(limit=limit, day=day),
+                "stats": paper_trade_stats(day),
+            })
+            return
+
+        if parsed.path == "/api/daytrade/scan":
+            params = parse_qs(parsed.query)
+            try:
+                limit = int_query_param(params, "limit", 12, maximum=25)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            symbols = [s for s in (params.get("symbols") or [""])[0].split(",") if s.strip()]
+            try:
+                payload = scan_daily_setups(symbols or DEFAULT_WATCHLIST_UNIVERSE, limit=limit)
+            except Exception as exc:
+                self.send_json({"error": f"scan failed: {exc}"}, 502)
+                return
+            payload["source"] = "Yahoo daily closes via SQLite cache"
+            self.send_json(payload)
+            return
+
+        if parsed.path == "/api/daytrade/plan":
+            params = parse_qs(parsed.query)
+            symbol = (params.get("symbol") or [""])[0].strip()
+            if not symbol:
+                self.send_json({"error": "symbol is required"}, 400)
+                return
+            stop_rule = (params.get("stop") or ["or_mid"])[0].strip().lower()
+            if stop_rule not in {"or_mid", "or_low", "or_high"}:
+                self.send_json({"error": "stop must be or_mid, or_low or or_high"}, 400)
+                return
+            try:
+                budget = float_query_param(params, "budget", 100_000.0, minimum=1.0, maximum=100_000_000.0)
+                max_loss = float_query_param(params, "max_loss", 1_000.0, minimum=1.0, maximum=1_000_000.0)
+                target_r = float_query_param(params, "target_r", 2.0, minimum=0.1, maximum=20.0)
+                replays = int_query_param(params, "replays", 10_000, minimum=100, maximum=20_000)
+                or_minutes = int_query_param(params, "or_minutes", 15, minimum=5, maximum=60)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            try:
+                payload = build_day_trade_plan(
+                    symbol,
+                    budget=budget,
+                    max_loss=max_loss,
+                    stop_rule=stop_rule,
+                    target_r=target_r,
+                    or_minutes=or_minutes,
+                    replays=replays,
+                )
+            except DayTradeError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self.send_json({"error": f"plan failed: {exc}"}, 502)
+                return
+            self.send_json(payload)
             return
 
         if parsed.path == "/api/cache":
             self.send_json(get_cache_stats())
             return
 
+        if parsed.path == "/api/dhan/config":
+            self.send_json(get_dhan_status())
+            return
+
         if parsed.path in {"/", "/index.html"}:
             self.send_static(STATIC_DIR / "index.html")
             return
 
-        requested = (STATIC_DIR / parsed.path.lstrip("/")).resolve()
-        if STATIC_DIR.resolve() not in requested.parents and requested != STATIC_DIR.resolve():
-            self.send_error(403)
+        asset_name = parsed.path.lstrip("/")
+        if asset_name not in PUBLIC_ASSETS:
+            self.send_error(404)
+            return
+        requested = (STATIC_DIR / asset_name).resolve()
+        if requested.parent != STATIC_DIR.resolve():
+            self.send_error(404)
             return
         self.send_static(requested)
 
