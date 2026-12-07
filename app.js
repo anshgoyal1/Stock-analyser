@@ -100,6 +100,10 @@ const els = {
   dhanModeBadge: document.querySelector("#dhan-mode-badge"),
   dhanSyncBtn: document.querySelector("#dhan-sync-btn"),
   dhanConfigForm: document.querySelector("#dhan-config-form"),
+  backupExportBtn: document.querySelector("#backup-export-btn"),
+  backupImportInput: document.querySelector("#backup-import-input"),
+  backupImportBtn: document.querySelector("#backup-import-btn"),
+  backupStatus: document.querySelector("#backup-status"),
   dhanClientId: document.querySelector("#dhan-client-id"),
   dhanAccessToken: document.querySelector("#dhan-access-token"),
   dhanClearBtn: document.querySelector("#dhan-clear-btn"),
@@ -1924,6 +1928,88 @@ if (els.dhanClearBtn) {
       els.dhanAccessToken.value = "";
       loadDhanStatus();
       setStatus("Cleared DhanHQ credentials; using public scrip master + Yahoo Finance.");
+    }
+  });
+}
+
+function backupFilename() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  return `stock-analyser-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
+    now.getHours(),
+  )}${pad(now.getMinutes())}.json`;
+}
+
+function setBackupStatus(text) {
+  if (els.backupStatus) els.backupStatus.textContent = text;
+}
+
+if (els.backupExportBtn) {
+  els.backupExportBtn.addEventListener("click", async () => {
+    els.backupExportBtn.disabled = true;
+    try {
+      const response = await fetch(`${API_BASE}/api/backup`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "could not build the backup");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = backupFilename();
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      const trades = (data.paper_trades || []).length;
+      setBackupStatus(
+        data.dhan
+          ? `Downloaded ${trades} paper trades and the saved Dhan credentials.`
+          : `Downloaded ${trades} paper trades without the Dhan credentials — unlock writes (/?write_token=…) or export from the machine running the app to include them.`,
+      );
+    } catch (error) {
+      setBackupStatus(`Export failed: ${error.message}`);
+    } finally {
+      els.backupExportBtn.disabled = false;
+    }
+  });
+}
+
+if (els.backupImportBtn) {
+  els.backupImportBtn.addEventListener("click", async () => {
+    const file = els.backupImportInput && els.backupImportInput.files && els.backupImportInput.files[0];
+    if (!file) {
+      setBackupStatus("Choose a backup .json file first.");
+      return;
+    }
+    els.backupImportBtn.disabled = true;
+    try {
+      let payload;
+      try {
+        payload = JSON.parse(await file.text());
+      } catch {
+        throw new Error("that file is not valid JSON");
+      }
+      const response = await fetch(`${API_BASE}/api/backup/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "could not restore that backup");
+      const restored = data.restored || {};
+      await loadPaperTrades();
+      loadDhanStatus();
+      setBackupStatus(
+        `Restored ${restored.trades_imported || 0} trades (${restored.trades_skipped || 0} already present${
+          restored.trades_invalid ? `, ${restored.trades_invalid} unreadable` : ""
+        }). ${restored.dhan_restored ? "Dhan credentials restored." : "The file held no Dhan credentials."}`,
+      );
+      if (els.backupImportInput) els.backupImportInput.value = "";
+      setStatus(`Backup restored: ${restored.trades_imported || 0} new paper trades.`);
+    } catch (error) {
+      setBackupStatus(`Restore failed: ${error.message}`);
+    } finally {
+      els.backupImportBtn.disabled = false;
     }
   });
 }

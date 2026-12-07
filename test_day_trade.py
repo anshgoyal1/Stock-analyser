@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 
 import pandas as pd
 
@@ -227,6 +228,83 @@ class PaperLogTest(unittest.TestCase):
         cache_db.close_paper_trade(trade["id"], 98.0)
         with self.assertRaises(ValueError):
             cache_db.close_paper_trade(trade["id"], 105.0)
+
+
+class BackupRoundTripTest(unittest.TestCase):
+    """A redeploy wipes data/, so export and restore have to survive it exactly."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sa-backup-")
+        self.previous = os.environ.get("STOCK_ANALYZER_CACHE_DB")
+        os.environ["STOCK_ANALYZER_CACHE_DB"] = os.path.join(self.tmp, "backup.db")
+
+    def tearDown(self):
+        if self.previous is None:
+            os.environ.pop("STOCK_ANALYZER_CACHE_DB", None)
+        else:
+            os.environ["STOCK_ANALYZER_CACHE_DB"] = self.previous
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_a_backup_restores_into_a_wiped_database(self):
+        cache_db.record_paper_trade("TCS.NS", 10, 100.0, 98.0, 104.0)
+        closed = cache_db.record_paper_trade("INFY.NS", 5, 1500.0, 1480.0)
+        cache_db.close_paper_trade(closed["id"], 1520.0)
+        cache_db.set_dhan_credentials("1100123456", "token-abc")
+
+        backup = cache_db.export_backup()
+        self.assertEqual(backup["format"], cache_db.BACKUP_FORMAT)
+        self.assertEqual(len(backup["paper_trades"]), 2)
+        self.assertEqual(backup["dhan"], {"client_id": "1100123456", "access_token": "token-abc"})
+
+        # The same file against the empty database a fresh deploy starts with.
+        fresh = Path(self.tmp) / "fresh.db"
+        result = cache_db.import_backup(backup, db_path=fresh)
+        self.assertEqual(result["trades_imported"], 2)
+        self.assertEqual(result["trades_invalid"], 0)
+        self.assertTrue(result["dhan_restored"])
+
+        trades = {trade["symbol"]: trade for trade in cache_db.list_paper_trades(db_path=fresh)}
+        self.assertEqual(trades["TCS.NS"]["status"], "open")
+        self.assertAlmostEqual(trades["TCS.NS"]["entry"], 100.0)
+        self.assertEqual(trades["INFY.NS"]["status"], "closed")
+        self.assertAlmostEqual(trades["INFY.NS"]["pnl"], 100.0)  # (1520 - 1500) * 5
+        self.assertEqual(cache_db.paper_trade_stats(db_path=fresh)["open_trades"], 1)
+
+    def test_restoring_the_same_file_twice_adds_nothing(self):
+        cache_db.record_paper_trade("TCS.NS", 10, 100.0, 98.0)
+        backup = cache_db.export_backup()
+        first = cache_db.import_backup(backup)
+        second = cache_db.import_backup(backup)
+        self.assertEqual((first["trades_imported"], first["trades_skipped"]), (0, 1))
+        self.assertEqual((second["trades_imported"], second["trades_skipped"]), (0, 1))
+        self.assertEqual(len(cache_db.list_paper_trades()), 1)
+
+    def test_a_credential_free_backup_still_moves_the_log(self):
+        cache_db.record_paper_trade("TCS.NS", 10, 100.0, 98.0)
+        cache_db.set_dhan_credentials("1100123456", "token-abc")
+        backup = cache_db.export_backup(include_credentials=False)
+        self.assertIsNone(backup["dhan"])
+        self.assertNotIn("token-abc", str(backup))
+        result = cache_db.import_backup(backup, db_path=Path(self.tmp) / "fresh.db")
+        self.assertEqual(result["trades_imported"], 1)
+        self.assertFalse(result["dhan_restored"])
+
+    def test_junk_rows_and_foreign_files_are_reported(self):
+        with self.assertRaises(ValueError):
+            cache_db.import_backup({"format": "something-else", "paper_trades": []})
+        with self.assertRaises(ValueError):
+            cache_db.import_backup([1, 2, 3])
+        result = cache_db.import_backup(
+            {
+                "format": cache_db.BACKUP_FORMAT,
+                "version": 1,
+                "paper_trades": [
+                    {"symbol": "TCS.NS", "shares": "lots", "entry": 100, "stop": 99, "opened_at": 1},
+                    {"symbol": "INFY.NS", "shares": 5, "entry": 1500, "stop": 1480, "opened_at": 1},
+                ],
+            }
+        )
+        self.assertEqual((result["trades_invalid"], result["trades_imported"]), (1, 1))
 
 
 class TimeMachineTest(unittest.TestCase):

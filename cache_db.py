@@ -667,3 +667,208 @@ def clear_dhan_credentials(db_path: Path | None = None) -> None:
             conn.commit()
     finally:
         conn.close()
+
+
+BACKUP_FORMAT = "stock-analyser-backup"
+BACKUP_VERSION = 1
+
+
+def _paper_row_for_backup(row: sqlite3.Row) -> dict[str, Any]:
+    """One paper_trades row with epoch timestamps, the shape a backup file stores."""
+    return {
+        "id": int(row["id"]),
+        "symbol": row["symbol"],
+        "shares": int(row["shares"]),
+        "entry": float(row["entry"]),
+        "stop": float(row["stop"]),
+        "target": float(row["target"]) if row["target"] is not None else None,
+        "opened_at": float(row["opened_at"]),
+        "opened_day": row["opened_day"],
+        "exit_price": float(row["exit_price"]) if row["exit_price"] is not None else None,
+        "closed_at": float(row["closed_at"]) if row["closed_at"] is not None else None,
+        "closed_day": row["closed_day"],
+        "pnl": float(row["pnl"]) if row["pnl"] is not None else None,
+        "status": row["status"],
+    }
+
+
+def export_backup(
+    *, include_credentials: bool = True, db_path: Path | None = None
+) -> dict[str, Any]:
+    """The state a wiped data/ directory loses: the paper log plus the saved Dhan config.
+
+    include_credentials=False keeps the access token out of the file, for a download
+    that leaves the machine or a public deployment the caller cannot authenticate on.
+    """
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute("SELECT * FROM paper_trades ORDER BY opened_at").fetchall()
+        trades = [_paper_row_for_backup(row) for row in rows]
+    finally:
+        conn.close()
+
+    dhan = None
+    if include_credentials:
+        creds = get_dhan_credentials(db_path=db_path)
+        if creds["client_id"] and creds["access_token"]:
+            dhan = {"client_id": creds["client_id"], "access_token": creds["access_token"]}
+
+    payload: dict[str, Any] = {
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "exported_at": _format_iso(time.time()),
+        "paper_trades": trades,
+        "dhan": dhan,
+    }
+    if not include_credentials:
+        payload["note"] = (
+            "Dhan credentials are left out of this download. Export from the machine running "
+            "the app, or unlock writes on the deployment first, to include them."
+        )
+    return payload
+
+
+def _backup_float(value: Any) -> float | None:
+    """A backup number, or None for the empty cells of an open trade."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return float(value)
+
+
+def _backup_timestamp(value: Any) -> float | None:
+    """Backups store epoch seconds; also accept the '%Y-%m-%d %H:%M:%S' form we display."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+
+
+def _backup_trade_row(raw: Any) -> tuple[Any, ...] | None:
+    """Validate one trade from a backup file into a paper_trades row, or None if unusable."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        symbol = str(raw.get("symbol") or "").strip().upper()
+        shares = int(raw.get("shares"))
+        entry = float(raw.get("entry"))
+        stop = float(raw.get("stop"))
+        target = _backup_float(raw.get("target"))
+        opened_at = _backup_timestamp(raw.get("opened_at"))
+        exit_price = _backup_float(raw.get("exit_price"))
+        closed_at = _backup_timestamp(raw.get("closed_at"))
+        pnl = _backup_float(raw.get("pnl"))
+    except (TypeError, ValueError):
+        return None
+    if not symbol or shares < 1 or entry <= 0 or stop <= 0:
+        return None
+    if opened_at is None or opened_at <= 0:
+        return None
+    if exit_price is not None and exit_price <= 0:
+        return None
+
+    closed = str(raw.get("status") or "").strip().lower() == "closed" and exit_price is not None
+    if not closed:
+        exit_price, closed_at, pnl = None, None, None
+    elif pnl is None:
+        pnl = round((exit_price - entry) * shares, 2)
+
+    opened_day = str(raw.get("opened_day") or "").strip() or ist_day(opened_at)
+    closed_day = None
+    if closed:
+        closed_day = str(raw.get("closed_day") or "").strip() or ist_day(closed_at or opened_at)
+
+    return (
+        symbol,
+        shares,
+        entry,
+        stop,
+        target,
+        opened_at,
+        opened_day,
+        exit_price,
+        closed_at,
+        closed_day,
+        pnl,
+        "closed" if closed else "open",
+    )
+
+
+def import_backup(payload: Any, db_path: Path | None = None) -> dict[str, Any]:
+    """Merge a backup file back into the local database.
+
+    Non-destructive and idempotent: existing trades are matched on symbol and open time,
+    so restoring the same file twice adds nothing. Returns what was imported.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("a backup file must be a JSON object")
+    found_format = str(payload.get("format") or "")
+    if found_format and found_format != BACKUP_FORMAT:
+        raise ValueError(f"that file is not a {BACKUP_FORMAT} backup")
+    version = payload.get("version", BACKUP_VERSION)
+    try:
+        version = int(version)
+    except (TypeError, ValueError):
+        raise ValueError("the backup version must be a number") from None
+    if version > BACKUP_VERSION:
+        raise ValueError(
+            f"backup version {version} is newer than this app understands (max {BACKUP_VERSION})"
+        )
+
+    raw_trades = payload.get("paper_trades") or []
+    if not isinstance(raw_trades, list):
+        raise ValueError("paper_trades must be a list")
+
+    imported = skipped = invalid = 0
+    conn = _connect(db_path)
+    try:
+        for raw in raw_trades:
+            row = _backup_trade_row(raw)
+            if row is None:
+                invalid += 1
+                continue
+            symbol, _shares, _entry, _stop, _target, opened_at = row[:6]
+            existing = conn.execute(
+                "SELECT 1 FROM paper_trades WHERE symbol = ? AND ABS(opened_at - ?) < 0.5",
+                (symbol, opened_at),
+            ).fetchone()
+            if existing:
+                skipped += 1
+                continue
+            with _WRITE_LOCK:
+                conn.execute(
+                    """
+                    INSERT INTO paper_trades
+                        (symbol, shares, entry, stop, target, opened_at, opened_day,
+                         exit_price, closed_at, closed_day, pnl, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row,
+                )
+                conn.commit()
+            imported += 1
+    finally:
+        conn.close()
+
+    dhan_restored = False
+    dhan = payload.get("dhan")
+    if isinstance(dhan, dict):
+        client_id = str(dhan.get("client_id") or "").strip()
+        access_token = str(dhan.get("access_token") or "").strip()
+        if client_id and access_token:
+            set_dhan_credentials(client_id, access_token, db_path=db_path)
+            dhan_restored = True
+
+    return {
+        "trades_found": len(raw_trades),
+        "trades_imported": imported,
+        "trades_skipped": skipped,
+        "trades_invalid": invalid,
+        "dhan_restored": dhan_restored,
+        "restored_at": _format_iso(time.time()),
+        "stats": paper_trade_stats(db_path=db_path),
+    }

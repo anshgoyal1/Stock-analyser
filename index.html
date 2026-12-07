@@ -584,6 +584,27 @@
           <article class="panel">
             <div class="panel-head">
               <div>
+                <h3>Backup &amp; Restore</h3>
+                <p id="backup-status">Render Free wipes the data folder on every restart and deploy. Download the paper log and saved Dhan credentials as one JSON file, then restore that file after a redeploy.</p>
+              </div>
+              <div class="watchlist-actions">
+                <button id="backup-export-btn" class="secondary-button" type="button">⬇ Download backup</button>
+              </div>
+            </div>
+            <div class="dhan-form">
+              <label class="ticket-field">
+                <span>Restore from a backup file</span>
+                <input id="backup-import-input" class="mono" type="file" accept="application/json,.json" />
+              </label>
+              <div class="dhan-form-actions">
+                <button id="backup-import-btn" class="btn-primary" type="button">⬆ Restore backup</button>
+              </div>
+            </div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
                 <h3>Recent Searches History</h3>
                 <p>Last analyzed stocks stored in SQLite (click any row to open in Terminal)</p>
               </div>
@@ -594,6 +615,6 @@
       </section>
     </main>
 
-    <script src="app.js?v=20261205-chart" defer></script>
+    <script src="app.js?v=20261207-backup" defer></script>
   </body>
 </html>

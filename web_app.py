@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -17,9 +18,11 @@ from cache_db import (
     clear_cache,
     clear_dhan_credentials,
     close_paper_trade,
+    export_backup,
     get_cache_stats,
     get_pinned_watchlist,
     get_recent_searches,
+    import_backup,
     list_paper_trades,
     paper_trade_stats,
     record_paper_trade,
@@ -44,6 +47,9 @@ STATIC_DIR = ROOT / "static" if (ROOT / "static").is_dir() else ROOT
 # Only these top-level asset files are published over HTTP. Everything else in the
 # project folder (data/stock_cache.db, *.py sources, .cache/, charts/) stays private.
 PUBLIC_ASSETS = frozenset({"index.html", "app.js", "styles.css", "favicon.ico"})
+
+# A restore file is a few hundred KB at most; anything bigger is not a backup.
+MAX_BACKUP_BYTES = 5 * 1024 * 1024
 
 
 def normalize_public_host(value: str) -> str:
@@ -136,6 +142,18 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
+
+    def send_download(self, payload: dict, filename: str) -> None:
+        """Send a JSON body as a file, never cached."""
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if not getattr(self, "_head_only", False):
@@ -270,6 +288,30 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def backup_access(self) -> bool | None:
+        """Whether this download may carry the saved Dhan token.
+
+        A backup is a read, so an allow-listed public host is still served one; it just
+        keeps the access token out unless the request proves it holds the write token.
+        None means the request was refused and its response has already been sent.
+        """
+        if not self.host_allowed():
+            self.send_json(
+                {"error": "Requests must target a loopback or an allow-listed host."}, 403
+            )
+            return None
+        if self.is_loopback_host(self.headers.get("Host") or ""):
+            return True
+        # A token that was offered but is wrong is a mistake worth reporting, not a
+        # reason to hand back a backup silently missing its credentials.
+        if self.request_write_token() and not self.write_token_ok():
+            self.send_json(
+                {"error": "That write token is not valid. Open /?write_token=<token> once in this browser."},
+                401,
+            )
+            return None
+        return bool(WRITE_TOKEN) and self.write_token_ok()
+
     def send_write_unlock(self) -> None:
         """Trade a correct ?write_token= for an HttpOnly cookie, then drop it from the URL."""
         cookie = (
@@ -332,6 +374,28 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                 return
             set_dhan_credentials(client_id, access_token)
             self.send_json(get_dhan_status())
+            return
+        if parsed.path == "/api/backup/restore":
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                self.send_json({"error": "Content-Type must be application/json."}, 415)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_BACKUP_BYTES:
+                self.send_json({"error": "That backup file is larger than 5 MB."}, 413)
+                return
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self.send_json({"error": "the backup file must be JSON"}, 400)
+                return
+            try:
+                restored = import_backup(payload)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            self.send_json({"restored": restored, "dhan": get_dhan_status()})
             return
         if parsed.path == "/api/dhan/sync":
             synced = sync_nse_master_catalog(force=True)
@@ -548,6 +612,17 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             self.send_json({"status": "ok"})
             return
 
+        if parsed.path == "/api/backup":
+            include_credentials = self.backup_access()
+            if include_credentials is None:
+                return
+            stamp = time.strftime("%Y%m%d-%H%M", time.localtime())
+            self.send_download(
+                export_backup(include_credentials=include_credentials),
+                f"stock-analyser-backup-{stamp}.json",
+            )
+            return
+
         if parsed.path == "/api/cache":
             self.send_json(get_cache_stats())
             return
@@ -591,6 +666,10 @@ def main() -> None:
             print("Public writes require the write token.", flush=True)
         else:
             print("No WRITE_TOKEN set: public hosts are read-only.", flush=True)
+        print(
+            "Backups: downloads carry the Dhan token for loopback or unlocked requests only.",
+            flush=True,
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
