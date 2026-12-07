@@ -8,11 +8,13 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pandas as pd
 
 import cache_db
 import day_trade as dts
+import stock_analyzer as sa
 
 
 DAY = "2026-12-04"
@@ -228,6 +230,53 @@ class PaperLogTest(unittest.TestCase):
         cache_db.close_paper_trade(trade["id"], 98.0)
         with self.assertRaises(ValueError):
             cache_db.close_paper_trade(trade["id"], 105.0)
+
+
+class FundamentalsCachingTest(unittest.TestCase):
+    """An empty fundamentals fetch froze the panel for six hours once it was cached."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sa-fund-")
+        self.previous = os.environ.get("STOCK_ANALYZER_CACHE_DB")
+        os.environ["STOCK_ANALYZER_CACHE_DB"] = os.path.join(self.tmp, "fund.db")
+
+    def tearDown(self):
+        if self.previous is None:
+            os.environ.pop("STOCK_ANALYZER_CACHE_DB", None)
+        else:
+            os.environ["STOCK_ANALYZER_CACHE_DB"] = self.previous
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _ticker() -> mock.Mock:
+        ticker = mock.Mock()
+        ticker.ticker = "FAKE.NS"
+        ticker.info = {}
+        return ticker
+
+    def test_all_empty_fundamentals_are_not_cached(self):
+        with mock.patch.object(sa, "fetch_quote_summary", side_effect=RuntimeError("HTTP 401")):
+            _, _, fund = sa.extract_fundamentals("FAKE.NS", self._ticker())
+
+        self.assertTrue(all(value is None for value in fund.values()))
+        cached, _ = cache_db.cache_get("fundamentals", "FAKE.NS")
+        self.assertIsNone(cached)
+
+    def test_a_full_fetch_is_still_cached(self):
+        modules = {
+            "price": {"longName": "Fake Ltd", "currency": "INR", "marketCap": {"raw": 1e10}},
+            "summaryDetail": {"trailingPE": {"raw": 20.0}, "forwardPE": {"raw": 18.0}},
+            "defaultKeyStatistics": {"priceToBook": {"raw": 2.0}, "trailingEps": {"raw": 50.0}},
+            "financialData": {"returnOnEquity": {"raw": 0.2}, "profitMargins": {"raw": 0.15}},
+        }
+        with mock.patch.object(sa, "fetch_quote_summary", return_value=modules):
+            name, _, fund = sa.extract_fundamentals("FAKE.NS", self._ticker())
+
+        self.assertEqual(name, "Fake Ltd")
+        self.assertEqual(fund["trailing_pe"], 20.0)
+        cached, _ = cache_db.cache_get("fundamentals", "FAKE.NS")
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["fundamentals"]["return_on_equity"], 0.2)
 
 
 class BackupRoundTripTest(unittest.TestCase):

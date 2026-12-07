@@ -120,6 +120,12 @@ def yahoo_value(value: Any) -> Any:
     return value
 
 
+def yahoo_percent(value: Any) -> float | None:
+    """Turn a Yahoo fraction (0.004 = 0.4%) into the percent yfinance's .info reports."""
+    raw = safe_float(yahoo_value(value))
+    return None if raw is None else raw * 100
+
+
 def yahoo_get_json(
     url: str,
     params: dict[str, Any] | None,
@@ -192,6 +198,105 @@ def yahoo_get_text(
         )
         response.raise_for_status()
         return response.text
+
+
+# The crumb only works with the cookie jar that issued it, so one session is shared
+# and its crumb reused for a while rather than fetched ahead of every summary call.
+_YAHOO_QUOTE_SESSION = requests.Session()
+_YAHOO_CRUMB: dict[str, Any] = {"value": "", "expires_at": 0.0}
+YAHOO_CRUMB_TTL_SECONDS = 1800
+
+
+def _yahoo_session_get(
+    session: requests.Session,
+    url: str,
+    params: dict[str, Any] | None,
+    ssl_verify: str,
+    warnings: list[str],
+) -> requests.Response:
+    """GET through a shared session, retrying without certificate checks in auto mode."""
+    verify = ssl_verify != "off"
+    try:
+        return session.get(url, params=params, headers=YAHOO_HEADERS, timeout=15, verify=verify)
+    except requests.exceptions.SSLError:
+        if ssl_verify != "auto":
+            raise
+        warnings.append(
+            "SSL certificate verification failed for Yahoo Finance; retried with "
+            "verification disabled for this request."
+        )
+        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
+        return session.get(url, params=params, headers=YAHOO_HEADERS, timeout=15, verify=False)
+
+
+def yahoo_crumb(ssl_verify: str, warnings: list[str]) -> str:
+    """Return Yahoo's quoteSummary crumb, priming the cookies it belongs to first.
+
+    quoteSummary answers 401 unless a request carries both a Yahoo cookie and the
+    crumb issued for that cookie, so the cookies are primed and the crumb is read
+    back through the same session. Sharing the crumb across threads is deliberate:
+    a doubled fetch at worst wastes one request, and a stale crumb is caught by the
+    401 retry in fetch_quote_summary().
+    """
+    if _YAHOO_CRUMB["value"] and time.time() < _YAHOO_CRUMB["expires_at"]:
+        return str(_YAHOO_CRUMB["value"])
+    # fc.yahoo.com answers 404 but still sets the consent/A1 cookies the crumb needs.
+    _yahoo_session_get(_YAHOO_QUOTE_SESSION, "https://fc.yahoo.com", None, ssl_verify, warnings)
+    response = _yahoo_session_get(
+        _YAHOO_QUOTE_SESSION,
+        "https://query1.finance.yahoo.com/v1/test/getcrumb",
+        None,
+        ssl_verify,
+        warnings,
+    )
+    crumb = (response.text or "").strip()
+    if response.status_code != 200 or not crumb or "<" in crumb or len(crumb) > 32:
+        raise RuntimeError(
+            f"Yahoo did not issue a quoteSummary crumb (HTTP {response.status_code})."
+        )
+    _YAHOO_CRUMB["value"] = crumb
+    _YAHOO_CRUMB["expires_at"] = time.time() + YAHOO_CRUMB_TTL_SECONDS
+    return crumb
+
+
+def fetch_quote_summary(
+    symbol: str,
+    modules: list[str],
+    ssl_verify: str,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Fetch quoteSummary modules authenticated with Yahoo's cookie and crumb."""
+    url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{symbol}"
+    for attempt in (1, 2):
+        crumb = yahoo_crumb(ssl_verify, warnings)
+        response = _yahoo_session_get(
+            _YAHOO_QUOTE_SESSION,
+            url,
+            {"modules": ",".join(modules), "crumb": crumb},
+            ssl_verify,
+            warnings,
+        )
+        if response.status_code == 401 and attempt == 1:
+            # The held crumb no longer matches the session's cookies; ask for a fresh one.
+            _YAHOO_CRUMB["value"] = ""
+            _YAHOO_CRUMB["expires_at"] = 0.0
+            continue
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Yahoo quoteSummary request failed: HTTP {response.status_code} {response.reason}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError("Yahoo quoteSummary returned non-JSON content.") from exc
+        results = (payload.get("quoteSummary") or {}).get("result") or []
+        if not results:
+            error = ((payload.get("quoteSummary") or {}).get("error") or {}).get("description")
+            if error:
+                warnings.append(f"Yahoo quoteSummary reported: {error}.")
+            return {}
+        return results[0]
+    return {}
 
 
 def make_yfinance_ticker(symbol: str, ssl_verify: str, warnings: list[str]) -> yf.Ticker:
@@ -718,24 +823,12 @@ def extract_fundamentals(
 
     try:
         if needs_quote_summary:
-            payload = yahoo_get_json(
-                f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{symbol}",
-                {
-                    "modules": ",".join(
-                        [
-                            "price",
-                            "summaryDetail",
-                            "defaultKeyStatistics",
-                            "financialData",
-                        ]
-                    )
-                },
+            modules = fetch_quote_summary(
+                symbol,
+                ["price", "summaryDetail", "defaultKeyStatistics", "financialData"],
                 ssl_verify,
                 warnings,
             )
-            results = ((payload.get("quoteSummary") or {}).get("result") or [])
-            if results:
-                modules = results[0]
     except Exception as exc:
         warnings.append(f"Fundamentals endpoint failed; used yfinance fallback where possible. ({exc})")
 
@@ -766,7 +859,7 @@ def extract_fundamentals(
         "trailing_pe": pick(summary.get("trailingPE"), stats.get("trailingPE"), info.get("trailingPE")),
         "forward_pe": pick(summary.get("forwardPE"), stats.get("forwardPE"), info.get("forwardPE")),
         "price_to_book": pick(stats.get("priceToBook"), info.get("priceToBook")),
-        "dividend_yield": pick(summary.get("dividendYield"), info.get("dividendYield")),
+        "dividend_yield": pick(yahoo_percent(summary.get("dividendYield")), info.get("dividendYield")),
         "return_on_equity": pick(financial.get("returnOnEquity"), info.get("returnOnEquity")),
         "return_on_assets": pick(financial.get("returnOnAssets"), info.get("returnOnAssets")),
         "debt_to_equity": pick(financial.get("debtToEquity"), info.get("debtToEquity")),
@@ -779,11 +872,19 @@ def extract_fundamentals(
         "eps_trailing": pick(stats.get("trailingEps"), info.get("trailingEps")),
         "eps_forward": pick(stats.get("forwardEps"), info.get("forwardEps")),
     }
-    cache_set(
-        "fundamentals",
-        cache_key,
-        {"company_name": company_name, "currency": currency, "fundamentals": fundamentals},
-    )
+    if any(value is not None for value in fundamentals.values()):
+        cache_set(
+            "fundamentals",
+            cache_key,
+            {"company_name": company_name, "currency": currency, "fundamentals": fundamentals},
+        )
+    else:
+        # Caching an all-empty result would hold the panel blank for the whole TTL
+        # (six hours) even after the data source starts answering again.
+        warnings.append(
+            "Fundamentals were unavailable from every source just now; not cached, so "
+            "the next analysis retries."
+        )
     return company_name, currency, fundamentals
 
 
