@@ -13,3 +13,8 @@ services:
         value: "1"
       - key: MPLCONFIGDIR
         value: /tmp/matplotlib
+      # Shared secret for the write endpoints on the public URL. Leave it unset and
+      # the service is read-only: search, charts and scans still work, but nothing
+      # can be saved, cleared or overwritten by whoever holds the link.
+      - key: WRITE_TOKEN
+        sync: false

@@ -14,6 +14,11 @@ WorkingDirectory=/opt/stock-analyser
 # in web_app.py accepts loopback plus exactly these names, nothing else.
 Environment=PUBLIC_HOSTS=trade.example.com
 
+# Writes over the public hostname need this shared secret (header X-Write-Token, or
+# open https://<host>/?write_token=<token> once to get the unlock cookie). Leave it
+# unset to keep the public site read-only. Loopback writes never need it.
+Environment=WRITE_TOKEN=change-me-to-a-long-random-secret
+
 Environment=PYTHONUNBUFFERED=1
 # matplotlib writes its font cache under the working directory.
 Environment=MPLCONFIGDIR=/opt/stock-analyser/.cache/matplotlib

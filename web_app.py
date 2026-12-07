@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import mimetypes
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from cache_db import (
     clear_cache,
@@ -71,6 +72,23 @@ ALLOWED_PUBLIC_HOSTS = frozenset(
     if host
 )
 
+# A public host is reachable by anyone holding the URL, so writes there need this
+# shared secret as well. Unset means the public deployment serves reads only; a
+# loopback Host never needs a token, so local use is unchanged.
+WRITE_TOKEN = (os.environ.get("WRITE_TOKEN") or "").strip()
+WRITE_COOKIE_NAME = "stock_analyzer_write_token"
+WRITE_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
+
+
+def tokens_match(supplied: str, expected: str) -> bool:
+    """Constant-time compare that tolerates non-ASCII input instead of raising."""
+    if not supplied or not expected:
+        return False
+    try:
+        return hmac.compare_digest(supplied, expected)
+    except TypeError:
+        return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
 
 def float_query_param(
     params: dict[str, list[str]],
@@ -120,7 +138,8 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def send_static(self, path: Path) -> None:
         if not path.exists() or not path.is_file():
@@ -134,7 +153,13 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
+
+    def do_HEAD(self) -> None:
+        # Uptime checks and prefetchers send HEAD; answer with GET's headers only.
+        self._head_only = True
+        self.do_GET()
 
     def do_OPTIONS(self) -> None:
         # No CORS headers are advertised, so cross-origin preflight fails by design.
@@ -190,8 +215,33 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             return True
         return normalize_public_host(host) in ALLOWED_PUBLIC_HOSTS
 
+    @staticmethod
+    def query_param(query: str, name: str) -> str:
+        """Read one query value verbatim, so a token keeps its + and = characters."""
+        for part in (query or "").split("&"):
+            key, _, value = part.partition("=")
+            if key == name:
+                return unquote(value).strip()
+        return ""
+
+    def request_write_token(self) -> str:
+        """The shared secret from the X-Write-Token header or the unlock cookie."""
+        header = (self.headers.get("X-Write-Token") or "").strip()
+        if header:
+            return header
+        for chunk in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = chunk.strip().partition("=")
+            if name == WRITE_COOKIE_NAME:
+                return unquote(value.strip())
+        return ""
+
+    def write_token_ok(self) -> bool:
+        if not WRITE_TOKEN:
+            return False
+        return tokens_match(self.request_write_token(), WRITE_TOKEN)
+
     def require_local_write(self) -> bool:
-        """Gate every write on an allowed Host plus a matching Origin."""
+        """Gate every write on an allowed Host, a matching Origin and the write token."""
         if not self.host_allowed():
             self.send_json(
                 {"error": "Requests must target a loopback or an allow-listed host."}, 403
@@ -200,7 +250,40 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         if not self.origin_allowed():
             self.send_json({"error": "Cross-origin requests are not allowed."}, 403)
             return False
+        if self.is_loopback_host(self.headers.get("Host") or ""):
+            return True
+        # Anyone who has the public URL reaches this point, so writes need the secret.
+        if not WRITE_TOKEN:
+            self.send_json(
+                {"error": "This deployment is read-only. Set WRITE_TOKEN to enable writes."},
+                403,
+            )
+            return False
+        if not self.write_token_ok():
+            self.send_json(
+                {
+                    "error": "A write token is required. Open /?write_token=<token> once in "
+                    "this browser, or send the X-Write-Token header."
+                },
+                401,
+            )
+            return False
         return True
+
+    def send_write_unlock(self) -> None:
+        """Trade a correct ?write_token= for an HttpOnly cookie, then drop it from the URL."""
+        cookie = (
+            f"{WRITE_COOKIE_NAME}={quote(WRITE_TOKEN, safe='')}; Path=/; "
+            f"Max-Age={WRITE_COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
+        )
+        if not self.is_loopback_host(self.headers.get("Host") or ""):
+            cookie += "; Secure"
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", cookie)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_POST(self) -> None:
         if not self.require_local_write():
@@ -474,6 +557,10 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in {"/", "/index.html"}:
+            supplied = self.query_param(parsed.query, "write_token")
+            if tokens_match(supplied, WRITE_TOKEN):
+                self.send_write_unlock()
+                return
             self.send_static(STATIC_DIR / "index.html")
             return
 
@@ -500,6 +587,10 @@ def main() -> None:
     if ALLOWED_PUBLIC_HOSTS:
         allowed = ", ".join(sorted(ALLOWED_PUBLIC_HOSTS))
         print(f"Writes also accepted for public host(s): {allowed}", flush=True)
+        if WRITE_TOKEN:
+            print("Public writes require the write token.", flush=True)
+        else:
+            print("No WRITE_TOKEN set: public hosts are read-only.", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

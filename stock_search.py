@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import difflib
+import functools
 import io
 import json
 import re
@@ -140,6 +141,52 @@ CATEGORIES = ("All", "Stocks", "F&O", "ETFs", "Mutual Funds", "Indices")
 _INSTRUMENT_LOCK = threading.Lock()
 _SEEDED_PATHS: set[str] = set()
 _CATALOG_SYNCED_PATHS: set[str] = set()
+
+# Typing in the search box fires a request per keystroke, so the catalog is kept
+# parsed and normalised in memory instead of being rebuilt from SQLite (and every
+# cached analysis payload) on each one. Short TTL keeps cached prices fresh.
+_CATALOG_CACHE_TTL = 20.0
+_CATALOG_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_CATALOG_CACHE_LOCK = threading.Lock()
+_SYNC_LOCK = threading.Lock()
+_SYNC_IN_PROGRESS = False
+
+
+def invalidate_catalog_cache(db_path: Path | None = None) -> None:
+    """Drop the in-memory search catalog after the instruments table changes."""
+    with _CATALOG_CACHE_LOCK:
+        if db_path is None:
+            _CATALOG_CACHE.clear()
+        else:
+            _CATALOG_CACHE.pop(str(db_path), None)
+
+
+def _prepare_instrument(inst: dict[str, Any]) -> dict[str, Any]:
+    """Precompute the lowercased/normalised fields the scorer reads for every row."""
+    ticker_raw = str(inst.get("ticker") or "").lower()
+    name_raw = str(inst.get("name") or "").lower()
+    aliases_csv = str(inst.get("aliases") or "").lower()
+    aliases_space = aliases_csv.replace(",", " ")
+    inst["_ticker_raw"] = ticker_raw
+    inst["_ticker_norm"] = _normalize(ticker_raw)
+    inst["_symbol_norm"] = _normalize(str(inst.get("symbol") or ""))
+    inst["_name_raw"] = name_raw
+    inst["_name_norm"] = _normalize(name_raw)
+    inst["_aliases_space"] = aliases_space
+    inst["_aliases_norm"] = _normalize(aliases_space)
+    inst["_alias_pairs"] = tuple(
+        (alias, _normalize(alias))
+        for alias in (part.strip() for part in aliases_csv.split(","))
+        if alias
+    )
+    inst["_words"] = tuple(
+        word for word in re.split(r"[^a-z0-9]+", f"{name_raw} {aliases_space}") if word
+    )
+    inst["_char_set"] = frozenset(
+        f"{inst['_ticker_norm']}{inst['_name_norm'][:40]}{inst['_aliases_norm'][:40]}"
+    )
+    inst["_word_stems"] = frozenset(word[:3] for word in inst["_words"])
+    return inst
 _NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Accept": "text/csv,application/json,*/*",
@@ -279,6 +326,7 @@ def upsert_instrument(
                 ),
             )
             conn.commit()
+        invalidate_catalog_cache(db_path)
     finally:
         conn.close()
 
@@ -412,10 +460,32 @@ def sync_dhan_scrip_master(
         ttl_seconds=7 * 24 * 60 * 60,
         db_path=db_path,
     )
+    invalidate_catalog_cache(db_path)
     return len(records)
 
 
+# A cold instance starts an empty catalog, so the first searches would otherwise each
+# kick off the same multi-megabyte downloads at once.
+_SYNC_RUNNING = threading.Event()
+
+
 def sync_nse_master_catalog(
+    *,
+    force: bool = False,
+    ssl_verify: str = "auto",
+    db_path: Path | None = None,
+) -> int:
+    """Sync the NSE equity/ETF lists and DhanHQ scrip master, one run at a time."""
+    if _SYNC_RUNNING.is_set():
+        return 0
+    _SYNC_RUNNING.set()
+    try:
+        return _sync_nse_master_catalog(force=force, ssl_verify=ssl_verify, db_path=db_path)
+    finally:
+        _SYNC_RUNNING.clear()
+
+
+def _sync_nse_master_catalog(
     *,
     force: bool = False,
     ssl_verify: str = "auto",
@@ -488,10 +558,17 @@ def sync_nse_master_catalog(
         db_path=db_path,
     )
     _CATALOG_SYNCED_PATHS.add(db_key)
+    invalidate_catalog_cache(db_path)
     return len(rows_to_insert)
 
 
 def _load_instruments(db_path: Path | None = None) -> list[dict[str, Any]]:
+    cache_key = str(db_path or "default")
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < _CATALOG_CACHE_TTL:
+            return cached[1]
+
     conn = _connect(db_path)
     try:
         _ensure_instruments_table(conn, str(db_path or "default"))
@@ -551,7 +628,9 @@ def _load_instruments(db_path: Path | None = None) -> list[dict[str, Any]]:
                 item["ref_price"] = None
                 item["ref_change_pct"] = None
                 item["price_live"] = False
-            result.append(item)
+            result.append(_prepare_instrument(item))
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE[cache_key] = (time.time(), result)
         return result
     finally:
         conn.close()
@@ -598,6 +677,13 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
+@functools.lru_cache(maxsize=32)
+def _query_parts(query: str) -> tuple[str, str, tuple[str, ...]]:
+    """Cache the per-query lowercasing, normalising and tokenising used by every row."""
+    q_raw = query.strip().lower()
+    return q_raw, _normalize(query), tuple(t for t in re.split(r"[^a-z0-9]+", q_raw) if t)
+
+
 def _is_subsequence(needle: str, haystack: str) -> bool:
     if not needle:
         return False
@@ -607,16 +693,24 @@ def _is_subsequence(needle: str, haystack: str) -> bool:
 
 def _match_brand(query: str, aliases_csv: str, name_lower: str) -> str | None:
     """Return the matched consumer brand label if the query hits a known brand alias."""
+    pairs = tuple(
+        (alias, _normalize(alias))
+        for alias in (part.strip().lower() for part in (aliases_csv or "").split(","))
+        if alias
+    )
+    return _match_brand_pairs(query, pairs, name_lower)
+
+
+def _match_brand_pairs(
+    query: str, alias_pairs: tuple[tuple[str, str], ...], name_lower: str
+) -> str | None:
+    """Brand-alias match using the normalised alias pairs precomputed per instrument."""
     q_clean = query.strip().lower()
     q_norm = _normalize(query)
-    if not q_norm or not aliases_csv:
+    if not q_norm or not alias_pairs:
         return None
 
-    for raw_alias in aliases_csv.split(","):
-        alias = raw_alias.strip()
-        if not alias:
-            continue
-        alias_norm = _normalize(alias)
+    for alias, alias_norm in alias_pairs:
         # Only label as a brand match when it isn't just repeating the company name word
         if alias in name_lower and q_clean not in alias:
             continue
@@ -630,23 +724,31 @@ def _match_brand(query: str, aliases_csv: str, name_lower: str) -> str | None:
     return None
 
 
-def score_instrument(query: str, inst: dict[str, Any]) -> tuple[float, str, str | None]:
-    """Return (score 0..100, match_type, brand_match) using multi-signal fuzzy matching."""
-    q_raw = query.strip().lower()
-    q_norm = _normalize(query)
+def score_instrument(
+    query: str, inst: dict[str, Any], *, fuzzy: bool = True
+) -> tuple[float, str, str | None]:
+    """Return (score 0..100, match_type, brand_match) using multi-signal fuzzy matching.
+
+    ``fuzzy=False`` skips only the expensive typo-tolerance step, which cannot beat
+    any strong (>=83) match and is therefore optional when enough of those exist.
+    """
+    q_raw, q_norm, q_tokens = _query_parts(query)
     if not q_norm:
         return 0.0, "", None
 
-    ticker_raw = str(inst["ticker"]).lower()
-    ticker_norm = _normalize(ticker_raw)
-    symbol_norm = _normalize(inst["symbol"])
-    name_raw = str(inst["name"]).lower()
-    name_norm = _normalize(name_raw)
-    aliases_csv = str(inst.get("aliases") or "").lower()
-    aliases_space = aliases_csv.replace(",", " ")
-    aliases_norm = _normalize(aliases_space)
+    if "_ticker_norm" not in inst:
+        inst = _prepare_instrument(dict(inst))
 
-    brand_match = _match_brand(query, aliases_csv, name_raw)
+    ticker_raw = inst["_ticker_raw"]
+    ticker_norm = inst["_ticker_norm"]
+    symbol_norm = inst["_symbol_norm"]
+    name_raw = inst["_name_raw"]
+    name_norm = inst["_name_norm"]
+    aliases_space = inst["_aliases_space"]
+    aliases_norm = inst["_aliases_norm"]
+    words = inst["_words"]
+
+    brand_match = _match_brand_pairs(query, inst["_alias_pairs"], name_raw)
 
     # 1. Exact ticker / symbol match
     if q_norm == ticker_norm or q_norm == symbol_norm:
@@ -661,11 +763,20 @@ def score_instrument(query: str, inst: dict[str, Any]) -> tuple[float, str, str 
     if brand_match:
         return 91.0, "brand", brand_match
 
-    # 4. Token prefix in company name / aliases
-    words = [w for w in re.split(r"[^a-z0-9]+", f"{name_raw} {aliases_space}") if w]
-    q_tokens = [t for t in re.split(r"[^a-z0-9]+", q_raw) if t]
-    if q_tokens and all(any(w.startswith(t) for w in words) for t in q_tokens):
-        return 88.0, "name", None
+    # 4. Token prefix in company name / aliases (cheap stem set first, full check after)
+    if q_tokens:
+        stems = inst["_word_stems"]
+        prefix_match = True
+        for token in q_tokens:
+            if len(token) <= 3:
+                if token not in stems:
+                    prefix_match = False
+                    break
+            elif token[:3] not in stems or not any(w.startswith(token) for w in words):
+                prefix_match = False
+                break
+        if prefix_match:
+            return 88.0, "name", None
 
     # 5. Contiguous substring
     if q_norm in ticker_norm:
@@ -674,36 +785,45 @@ def score_instrument(query: str, inst: dict[str, Any]) -> tuple[float, str, str 
         return 80.0, "name", None
 
     # 6. Subsequence match on ticker (e.g. "tatamtr" -> TATAMOTORS)
-    if len(q_norm) >= 3 and _is_subsequence(q_norm, ticker_norm):
+    if (
+        len(q_norm) >= 3
+        and len(q_norm) <= len(ticker_norm)
+        and q_norm[0] in ticker_norm
+        and _is_subsequence(q_norm, ticker_norm)
+    ):
         compactness = len(q_norm) / max(len(ticker_norm), 1)
         return round(68.0 + 14.0 * compactness, 1), "fuzzy-subseq", None
 
-    # 7. Typo tolerance via edit distance + SequenceMatcher (fast-filtered for 2700+ symbols)
+    # 7. Typo tolerance via edit distance + SequenceMatcher. Every expensive call is
+    # gated behind a cheap upper bound, because this is the hot path of autocomplete.
     best_fuzzy = 0.0
-    if len(q_norm) >= 3:
+    if fuzzy and len(q_norm) >= 3:
         q_set = set(q_norm)
-        if abs(len(q_norm) - len(ticker_norm)) <= 5 and len(q_set & set(ticker_norm)) >= 2:
-            dist_ticker = _levenshtein(q_norm, ticker_norm)
-            max_len = max(len(q_norm), len(ticker_norm), 1)
-            edit_sim = 1.0 - (dist_ticker / max_len)
-            seq_ticker = difflib.SequenceMatcher(None, q_norm, ticker_norm).ratio()
-            best_fuzzy = max(best_fuzzy, max(edit_sim, seq_ticker) * 82.0)
+        # A row must share most of the query's characters before similarity is worth it.
+        if len(q_set & inst["_char_set"]) >= max(2, len(q_set) // 2):
+            ticker_chars = q_set & frozenset(ticker_norm)
+            if (
+                abs(len(q_norm) - len(ticker_norm)) <= 5
+                and len(ticker_chars) >= 2
+                and len(ticker_chars) * 3 >= len(q_set) * 2
+            ):
+                max_len = max(len(q_norm), len(ticker_norm), 1)
+                edit_sim = 1.0 - (_levenshtein(q_norm, ticker_norm) / max_len)
+                best_fuzzy = max(best_fuzzy, edit_sim * 82.0)
 
-        for word in words:
-            if len(word) < 3 or abs(len(q_norm) - len(word)) > 4:
-                continue
-            if len(q_set & set(word)) < 2:
-                continue
-            dist_w = _levenshtein(q_norm, word)
-            sim_w = max(
-                1.0 - (dist_w / max(len(q_norm), len(word))),
-                difflib.SequenceMatcher(None, q_norm, word).ratio(),
-            )
-            best_fuzzy = max(best_fuzzy, sim_w * 79.0)
+            for word in words[:12]:
+                if len(word) < 3 or abs(len(q_norm) - len(word)) > 4:
+                    continue
+                word_chars = q_set & frozenset(word)
+                if len(word_chars) < 2 or len(word_chars) * 3 < len(q_set) * 2:
+                    continue
+                if len(q_norm) >= 5 and word[0] != q_norm[0]:
+                    continue
+                sim_w = 1.0 - (_levenshtein(q_norm, word) / max(len(q_norm), len(word)))
+                best_fuzzy = max(best_fuzzy, sim_w * 79.0)
 
-        if len(q_norm) >= 5 and len(q_set & set(name_norm[:16])) >= 3:
-            seq_name = difflib.SequenceMatcher(None, q_norm, name_norm[: max(len(q_norm) + 4, 12)]).ratio()
-            best_fuzzy = max(best_fuzzy, seq_name * 74.0)
+            # The full-name comparison is covered by the word loop above; comparing the
+            # query to every company name window was the most expensive part of a search.
 
     if best_fuzzy >= 56.0:
         return round(best_fuzzy, 1), "fuzzy", None
@@ -852,7 +972,14 @@ def fuzzy_search_stocks(
 ) -> list[dict[str, Any]]:
     """Search local SQLite multi-asset instruments (including synced NSE master) with fuzzy & brand matching."""
     if include_remote:
-        sync_nse_master_catalog(ssl_verify=ssl_verify, db_path=db_path)
+        # A cold instance has an empty catalog; refresh it in the background so the
+        # keystroke is answered from what is already known instead of waiting on
+        # multi-megabyte downloads (sync_nse_master_catalog ignores duplicate runs).
+        threading.Thread(
+            target=sync_nse_master_catalog,
+            kwargs={"ssl_verify": ssl_verify, "db_path": db_path},
+            daemon=True,
+        ).start()
 
     raw = query.strip()
     cat_filter = category.strip() if category else "All"
@@ -895,29 +1022,48 @@ def fuzzy_search_stocks(
 
     scored: list[dict[str, Any]] = []
     seen_symbols: set[str] = set()
+    pending: list[dict[str, Any]] = []
+    strong_matches = 0
+
+    def add_hit(inst: dict[str, Any], score: float, match_type: str, brand_match: str | None) -> None:
+        nonlocal strong_matches
+        scored.append(
+            {
+                "symbol": inst["symbol"],
+                "ticker": inst["ticker"],
+                "name": inst["name"],
+                "exchange": inst["exchange"],
+                "category": inst.get("category") or "Stocks",
+                "sector": inst["sector"],
+                "price": inst.get("ref_price"),
+                "change_pct": inst.get("ref_change_pct"),
+                "price_live": bool(inst.get("price_live")),
+                "dhan_security_id": inst.get("dhan_security_id") or "",
+                "dhan_segment": inst.get("dhan_segment") or "",
+                "score": score,
+                "match_type": match_type,
+                "brand_match": brand_match,
+                "source": "sqlite",
+            }
+        )
+        seen_symbols.add(inst["symbol"])
+        if score >= 83.0:
+            strong_matches += 1
+
     for inst in instruments:
-        score, match_type, brand_match = score_instrument(raw, inst)
+        score, match_type, brand_match = score_instrument(raw, inst, fuzzy=False)
         if score > 0:
-            scored.append(
-                {
-                    "symbol": inst["symbol"],
-                    "ticker": inst["ticker"],
-                    "name": inst["name"],
-                    "exchange": inst["exchange"],
-                    "category": inst.get("category") or "Stocks",
-                    "sector": inst["sector"],
-                    "price": inst.get("ref_price"),
-                    "change_pct": inst.get("ref_change_pct"),
-                    "price_live": bool(inst.get("price_live")),
-                    "dhan_security_id": inst.get("dhan_security_id") or "",
-                    "dhan_segment": inst.get("dhan_segment") or "",
-                    "score": score,
-                    "match_type": match_type,
-                    "brand_match": brand_match,
-                    "source": "sqlite",
-                }
-            )
-            seen_symbols.add(inst["symbol"])
+            add_hit(inst, score, match_type, brand_match)
+        else:
+            pending.append(inst)
+
+    # Typo tolerance can return at most ~82, so once `limit` stronger matches exist it
+    # cannot change the page. Skipping it is what keeps a keystroke fast on free hosting.
+    if pending and strong_matches < max(1, int(limit)):
+        for inst in pending:
+            score, match_type, brand_match = score_instrument(raw, inst, fuzzy=True)
+            if score > 0:
+                add_hit(inst, score, match_type, brand_match)
 
     scored.sort(key=lambda item: (-item["score"], len(item["ticker"]), item["ticker"]))
 

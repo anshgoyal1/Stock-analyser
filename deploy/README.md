@@ -69,8 +69,11 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/   # from a 2nd 
 ## 4. Run it as a service
 
 Edit `deploy/systemd/stock-analyzer.service` first: set `PUBLIC_HOSTS` to your real
-hostname, and check `User=` / the paths if you installed somewhere other than
-`/opt/stock-analyser` as `ubuntu`.
+hostname, set `WRITE_TOKEN` to a long random secret
+(`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`), and check `User=`
+/ the paths if you installed somewhere other than `/opt/stock-analyser` as `ubuntu`.
+Drop the `WRITE_TOKEN` line entirely if the site should stay read-only — search,
+charts and scans keep working, but nothing can be saved.
 
 ```bash
 sudo cp deploy/systemd/stock-analyzer.service /etc/systemd/system/
@@ -105,13 +108,27 @@ caddy hash-password --plaintext 'choose-a-password'
 ```bash
 # Page and assets
 curl -sS -o /dev/null -w '%{http_code}\n' https://trade.example.com/            # 200
-# A write from the allow-listed origin (this is what the guard gates)
-curl -sS -X POST -H 'Content-Type: application/json' -H 'Origin: https://trade.example.com' \
-     -d '{}' https://trade.example.com/api/cache/clear
+# A write with the token is accepted (here the empty Dhan body fails validation)
+curl -sS -X POST -H 'Content-Type: application/json' \
+     -H 'Origin: https://trade.example.com' -H "X-Write-Token: $WRITE_TOKEN" \
+     -d '{}' https://trade.example.com/api/dhan/config                        # 400
+# The same write without the token: refused for a stranger holding the link
+curl -sS -X POST -H 'Content-Type: application/json' \
+     -H 'Origin: https://trade.example.com' -d '{}' \
+     https://trade.example.com/api/dhan/config                                 # 401
 # A write that must be refused: a Host the allowlist does not name
 curl -sS -X POST -H 'Host: attacker.example.com' -H 'Content-Type: application/json' \
      -d '{}' https://trade.example.com/api/cache/clear                        # 403
+# Foreign Origin is still refused even with a valid token
+curl -sS -X POST -H 'Origin: https://evil.example.com' -H "X-Write-Token: $WRITE_TOKEN" \
+     -H 'Content-Type: application/json' -d '{}' \
+     https://trade.example.com/api/dhan/config                                 # 403
 ```
+
+In a browser, unlock writes once per device (30 days) by opening
+`https://trade.example.com/?write_token=<token>`; the redirect stores an HttpOnly
+cookie and removes the token from the address bar. The token is a write-only
+gate — reads stay public.
 
 ## Operational notes
 
@@ -124,5 +141,7 @@ curl -sS -X POST -H 'Host: attacker.example.com' -H 'Content-Type: application/j
   `sudo cp /opt/stock-analyser/data/stock_cache.db ~/stock_cache-$(date +%F).db`,
   and copy it off the box.
 - **No accounts.** The UI accepts Dhan broker credentials, so keep the Caddy
-  `basic_auth` block enabled, or restrict the hostname.
+  `basic_auth` block enabled, or restrict the hostname. `WRITE_TOKEN` stops
+  strangers from *changing* anything, but reads (prices, charts, the paper-trade
+  log) are still public.
 - **Updating:** `cd /opt/stock-analyser && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart stock-analyzer`.
