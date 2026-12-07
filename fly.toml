@@ -1,0 +1,53 @@
+# Fly.io config for the stock analyser (see Dockerfile).
+#
+# One-time setup, then redeploys are a single `fly deploy`:
+#   fly apps create stock-analyser-ansh     # or `fly launch` and keep this name
+#   fly secrets set WRITE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+#   fly deploy                              # creates the 1GB volume on first deploy
+#
+# The volume at /app/data holds data/stock_cache.db (price cache, watchlist, paper
+# trades, Dhan credentials), so that state finally survives a restart.
+
+app = "stock-analyser-ansh"
+primary_region = "bom"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8000"
+  PYTHONUNBUFFERED = "1"
+  MPLCONFIGDIR = "/app/.cache/matplotlib"
+  # Writes are only accepted for exactly these Host headers (DNS-rebinding guard).
+  # Keep this in step with `app` above; a stale value makes every write 403.
+  PUBLIC_HOSTS = "stock-analyser-ansh.fly.dev"
+  # Unset WRITE_TOKEN (fly secrets set) and the public site is read-only:
+  # search, charts and scans keep working, but nothing can be saved.
+
+[mounts]
+  source = "data"
+  destination = "/app/data"
+  # Created on the first `fly deploy`; 1GB is far more than the SQLite file needs.
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  # Always on: the whole point of leaving the free Render instance. A
+  # shared-cpu-1x/512MB machine plus a 1GB volume stays inside the $5 monthly
+  # Free-plan credit.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
