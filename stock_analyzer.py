@@ -216,9 +216,10 @@ FUNDAMENTAL_KEYS = (
     "eps_forward",
 )
 
-# Bumped whenever a cached payload's meaning changes. v2 derives the forward multiple
-# from the close, so payloads holding a source's own PE are not reused.
-FUNDAMENTALS_CACHE_PREFIX = "v2:"
+# Bumped whenever a cached payload's meaning changes. v3 estimates the forward year from
+# stockanalysis' still-open fiscal year instead of the one after it, so older payloads are
+# not reused.
+FUNDAMENTALS_CACHE_PREFIX = "v3:"
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -584,7 +585,13 @@ def stockanalysis_forward_eps(
     ssl_verify: str,
     warnings: list[str],
 ) -> float | None:
-    """Consensus next-year EPS from stockanalysis.com, used when TradingView is blocked."""
+    """Consensus EPS from stockanalysis.com, used when TradingView is blocked.
+
+    Its "EPS This Year" card is the fiscal year still open (FY2027E ending March 2027 for
+    an NSE name in December), which is the same year TradingView's next-FY estimate covers
+    and what a forward multiple conventionally means. "EPS Next Year" sits a year further
+    out, so reading it would price every stock on FY2028 earnings.
+    """
     base = symbol.split(".")[0].upper()
     if not base or base.startswith("^"):
         return None
@@ -604,7 +611,7 @@ def stockanalysis_forward_eps(
     if response.status_code != 200:
         raise RuntimeError(f"stockanalysis.com forecast page failed: HTTP {response.status_code}")
     match = re.search(
-        r"EPS Next Year</div>.{0,300}?text-2xl[^>]*>\s*(-?[\d,]+(?:\.\d+)?)",
+        r"EPS This Year.{0,300}?text-2xl[^>]*>\s*(-?[\d,]+(?:\.\d+)?)",
         response.text,
         re.S,
     )

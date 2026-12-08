@@ -365,8 +365,13 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertIsNotNone(source)
         self.assertIn("eps_forward", source["fundamentals"])
 
-    def test_stockanalysis_next_year_eps_is_parsed(self):
+    def test_the_still_open_fiscal_year_eps_is_parsed(self):
+        # "This Year" is FY2027E in December, the same year TradingView's next-FY estimate
+        # covers; "Next Year" is FY2028E and must not be used.
         page = (
+            '<div class="text-base">EPS This Year</div> <div class="mt-1 flex">'
+            '<div class="flex items-baseline text-2xl font-semibold text-gray-800">68.73 '
+            "<!--[0--><div class=\"ml-2\">from 32.40</div>"
             '<div class="text-base">EPS Next Year</div> <div class="mt-1 flex">'
             '<div class="flex items-baseline text-2xl font-semibold text-gray-800">73.30 '
             "<!--[0--><div class=\"ml-2\">from 68.73</div>"
@@ -375,7 +380,7 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         with mock.patch.object(sa.requests, "get", return_value=response):
             eps = sa.stockanalysis_forward_eps("RELIANCE.NS", "auto", [])
 
-        self.assertAlmostEqual(eps, 73.30, places=2)
+        self.assertAlmostEqual(eps, 68.73, places=2)
 
     def test_a_missing_estimate_falls_to_stockanalysis_and_the_price_sets_pe(self):
         tickertape = {
