@@ -365,10 +365,13 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertIsNotNone(source)
         self.assertIn("eps_forward", source["fundamentals"])
 
-    def test_the_still_open_fiscal_year_eps_is_parsed(self):
+    def test_the_still_open_fiscal_year_eps_and_its_year_are_parsed(self):
         # "This Year" is FY2027E in December, the same year TradingView's next-FY estimate
-        # covers; "Next Year" is FY2028E and must not be used.
+        # covers; "Next Year" is FY2028E and must not be used. The year comes from the
+        # estimate column header so the panel can name it.
         page = (
+            '<th title="FY 2027 analyst estimate">FY 2027E</th>'
+            '<th title="FY 2028 analyst estimate">FY 2028E</th>'
             '<div class="text-base">EPS This Year</div> <div class="mt-1 flex">'
             '<div class="flex items-baseline text-2xl font-semibold text-gray-800">68.73 '
             "<!--[0--><div class=\"ml-2\">from 32.40</div>"
@@ -378,9 +381,10 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         )
         response = mock.Mock(status_code=200, text=page)
         with mock.patch.object(sa.requests, "get", return_value=response):
-            eps = sa.stockanalysis_forward_eps("RELIANCE.NS", "auto", [])
+            estimate = sa.stockanalysis_forward_estimate("RELIANCE.NS", "auto", [])
 
-        self.assertAlmostEqual(eps, 68.73, places=2)
+        self.assertAlmostEqual(estimate["eps"], 68.73, places=2)
+        self.assertEqual(estimate["period"], "FY2027E")
 
     def test_a_missing_estimate_falls_to_stockanalysis_and_the_price_sets_pe(self):
         tickertape = {
@@ -390,13 +394,18 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         }
         with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
                 mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
-                mock.patch.object(sa, "stockanalysis_forward_eps", return_value=73.30):
+                mock.patch.object(
+                    sa,
+                    "stockanalysis_forward_estimate",
+                    return_value={"eps": 68.73, "period": "FY2027E"},
+                ):
             _, _, fund = sa.extract_fundamentals(
                 "RELIANCE.NS", None, use_cache=False, price=1333.0
             )
 
-        self.assertAlmostEqual(fund["eps_forward"], 73.30, places=2)
-        self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 73.30, places=4)
+        self.assertAlmostEqual(fund["eps_forward"], 68.73, places=2)
+        self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 68.73, places=4)
+        self.assertEqual(fund["eps_forward_period"], "FY2027E")
 
     def test_forward_pe_always_divides_the_panel_close_by_the_panel_eps(self):
         # Every source reports its own multiple against its own close; the panel must show
@@ -425,11 +434,17 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         }
         with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
                 mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
-                mock.patch.object(sa, "stockanalysis_forward_eps", return_value=-12.71):
+                mock.patch.object(
+                    sa,
+                    "stockanalysis_forward_estimate",
+                    return_value={"eps": -12.71, "period": "FY2027E"},
+                ):
             _, _, fund = sa.extract_fundamentals("SWIGGY.NS", None, use_cache=False, price=178.0)
 
         self.assertAlmostEqual(fund["eps_forward"], -12.71, places=2)
         self.assertIsNone(fund["forward_pe"])
+        # The year is still named even when a forecast loss leaves the multiple blank.
+        self.assertEqual(fund["eps_forward_period"], "FY2027E")
 
     def test_tickertape_gaps_are_filled_without_calling_yahoo(self):
         tickertape = {

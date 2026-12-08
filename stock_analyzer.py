@@ -214,12 +214,13 @@ FUNDAMENTAL_KEYS = (
     "book_value",
     "eps_trailing",
     "eps_forward",
+    # The fiscal year the forward EPS (and therefore the forward PE) refers to, e.g. FY2027E.
+    "eps_forward_period",
 )
 
-# Bumped whenever a cached payload's meaning changes. v3 estimates the forward year from
-# stockanalysis' still-open fiscal year instead of the one after it, so older payloads are
-# not reused.
-FUNDAMENTALS_CACHE_PREFIX = "v3:"
+# Bumped whenever a cached payload's meaning changes. v4 records which fiscal year the
+# forward estimate covers, so payloads without that label are not reused.
+FUNDAMENTALS_CACHE_PREFIX = "v4:"
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -580,17 +581,30 @@ STOCKANALYSIS_HEADERS = {
 }
 
 
-def stockanalysis_forward_eps(
+def stockanalysis_estimate_period(html: str) -> str | None:
+    """The fiscal year the page's earliest estimate column covers, e.g. "FY2027E".
+
+    The column header carries it as title="FY 2027 analyst estimate"; the visible text is
+    the fallback. It is the same column the "EPS This Year" card reads.
+    """
+    match = re.search(r'title="FY (\d{4}) analyst estimate"', html)
+    if not match:
+        match = re.search(r"FY (\d{4})E", html)
+    return f"FY{match.group(1)}E" if match else None
+
+
+def stockanalysis_forward_estimate(
     symbol: str,
     ssl_verify: str,
     warnings: list[str],
-) -> float | None:
-    """Consensus EPS from stockanalysis.com, used when TradingView is blocked.
+) -> dict[str, Any] | None:
+    """Consensus forward EPS and its fiscal year from stockanalysis.com.
 
-    Its "EPS This Year" card is the fiscal year still open (FY2027E ending March 2027 for
-    an NSE name in December), which is the same year TradingView's next-FY estimate covers
-    and what a forward multiple conventionally means. "EPS Next Year" sits a year further
-    out, so reading it would price every stock on FY2028 earnings.
+    Used when TradingView is blocked. Its "EPS This Year" card is the fiscal year still
+    open (FY2027E ending March 2027 for an NSE name in December), which is the same year
+    TradingView's next-FY estimate covers and what a forward multiple conventionally means.
+    "EPS Next Year" sits a year further out, so reading it would price every stock on
+    FY2028 earnings.
     """
     base = symbol.split(".")[0].upper()
     if not base or base.startswith("^"):
@@ -618,7 +632,10 @@ def stockanalysis_forward_eps(
     if not match:
         warnings.append(f"stockanalysis.com carries no forward EPS for {symbol}.")
         return None
-    return safe_float(match.group(1).replace(",", ""))
+    eps = safe_float(match.group(1).replace(",", ""))
+    if eps is None:
+        return None
+    return {"eps": eps, "period": stockanalysis_estimate_period(response.text)}
 
 
 def make_yfinance_ticker(symbol: str, ssl_verify: str, warnings: list[str]) -> yf.Ticker:
@@ -1158,12 +1175,14 @@ def extract_fundamentals(
     # asked for the estimate before the panel gives up on those two fields.
     if fundamentals.get("eps_forward") is None:
         try:
-            forward_eps = stockanalysis_forward_eps(symbol, ssl_verify, warnings)
+            estimate = stockanalysis_forward_estimate(symbol, ssl_verify, warnings)
         except Exception as exc:
             warnings.append(f"stockanalysis.com fundamentals failed. ({exc})")
-            forward_eps = None
-        if forward_eps is not None:
-            fundamentals["eps_forward"] = forward_eps
+            estimate = None
+        if estimate:
+            fundamentals["eps_forward"] = estimate["eps"]
+            # Named so the panel can say which year's estimate the two tiles use.
+            fundamentals["eps_forward_period"] = estimate.get("period")
 
     # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
     # outright, so it is consulted only when nothing else answered for this symbol.

@@ -244,9 +244,18 @@ function setStatus(text, kind = "", cacheMeta = null) {
   }
 }
 
-function metric(label, value, tone = "") {
+function metric(label, value, tone = "", note = "") {
   const cls = tone ? `mono ${tone}` : "mono";
-  return `<div class="metric"><span>${escapeHtml(label)}</span><strong class="${cls}">${value}</strong></div>`;
+  const noteHtml = note ? `<em class="metric-note">${escapeHtml(note)}</em>` : "";
+  return `<div class="metric"><span>${escapeHtml(label)}</span><strong class="${cls}">${value}</strong>${noteHtml}</div>`;
+}
+
+// Names the fiscal year the forward estimate covers, so the Forward PE and Forward EPS
+// tiles never leave the reader guessing which year's consensus they are priced on.
+function forwardEstimateNote(fund) {
+  const period = fund.eps_forward_period;
+  if (!period || fund.eps_forward === null || fund.eps_forward === undefined) return "";
+  return `${period} estimate`;
 }
 
 function ohlcItem(label, value, currency) {
@@ -1453,7 +1462,7 @@ function render(data) {
   els.fundamentalGrid.innerHTML = [
     metric("Market Cap", compact(fund.market_cap)),
     metric("Trailing PE", number(fund.trailing_pe)),
-    metric("Forward PE", number(fund.forward_pe)),
+    metric("Forward PE", number(fund.forward_pe), "", forwardEstimateNote(fund)),
     metric("Price to Book", number(fund.price_to_book)),
     metric("Dividend Yield", fund.dividend_yield !== null && fund.dividend_yield !== undefined ? `${number(fund.dividend_yield)}%` : "N/A"),
     metric("Debt to Equity", number(fund.debt_to_equity)),
@@ -1466,7 +1475,7 @@ function render(data) {
     metric("Earnings Growth", pct(fund.earnings_growth, true), fund.earnings_growth > 0 ? "up-text" : fund.earnings_growth < 0 ? "down-text" : ""),
     metric("Book Value", money(fund.book_value, currency)),
     metric("EPS (TTM)", money(fund.eps_trailing, currency)),
-    metric("EPS (Forward)", money(fund.eps_forward, currency)),
+    metric("EPS (Forward)", money(fund.eps_forward, currency), "", forwardEstimateNote(fund)),
   ].join("");
 
   const bestDay = hist.best_day;
