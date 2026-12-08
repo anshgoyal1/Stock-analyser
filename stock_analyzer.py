@@ -1130,8 +1130,10 @@ def extract_fundamentals(
         if forward_eps is not None:
             fundamentals["eps_forward"] = forward_eps
 
-    if fundamentals.get("forward_pe") is None and fundamentals.get("eps_forward") and price:
-        fundamentals["forward_pe"] = price / fundamentals["eps_forward"]
+    eps_forward = fundamentals.get("eps_forward")
+    if fundamentals.get("forward_pe") is None and price and eps_forward and eps_forward > 0:
+        # A loss-making forecast has no forward multiple to show.
+        fundamentals["forward_pe"] = price / eps_forward
 
     # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
     # outright, so it is consulted only when nothing else answered for this symbol.

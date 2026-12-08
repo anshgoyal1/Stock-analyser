@@ -388,6 +388,20 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertAlmostEqual(fund["eps_forward"], 73.30, places=2)
         self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 73.30, places=4)
 
+    def test_a_forecast_loss_leaves_forward_pe_empty(self):
+        tickertape = {
+            "company_name": "Swiggy",
+            "currency": "INR",
+            "fundamentals": {"market_cap": 4.9e11},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(sa, "stockanalysis_forward_eps", return_value=-12.71):
+            _, _, fund = sa.extract_fundamentals("SWIGGY.NS", None, use_cache=False, price=178.0)
+
+        self.assertAlmostEqual(fund["eps_forward"], -12.71, places=2)
+        self.assertIsNone(fund["forward_pe"])
+
     def test_tickertape_gaps_are_filled_without_calling_yahoo(self):
         tickertape = {
             "company_name": "Bajaj Housing Finance",
