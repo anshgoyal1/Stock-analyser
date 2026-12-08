@@ -548,6 +548,7 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         }
         with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
                 mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(sa, "make_yfinance_ticker", side_effect=RuntimeError("yahoo refused")), \
                 mock.patch.object(sa, "stockanalysis_forward_estimate", return_value=None):
             _, _, fund = sa.extract_fundamentals(
                 "INDUSINDBK.NS", None, use_cache=False, price=942.45
