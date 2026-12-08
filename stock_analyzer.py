@@ -216,6 +216,10 @@ FUNDAMENTAL_KEYS = (
     "eps_forward",
 )
 
+# Bumped whenever a cached payload's meaning changes. v2 derives the forward multiple
+# from the close, so payloads holding a source's own PE are not reused.
+FUNDAMENTALS_CACHE_PREFIX = "v2:"
+
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
 YFINANCE_INFO_FIELDS = {
@@ -282,6 +286,20 @@ def scale_or_none(value: Any, factor: float) -> float | None:
     """Rebase a ratio between the percent and fraction each source reports."""
     number = safe_float(value)
     return None if number is None else number * factor
+
+
+def forward_pe_from(price: Any, eps_forward: Any) -> float | None:
+    """Forward multiple on the panel's own basis: analysed close over the EPS shown.
+
+    Each source divides by its own close, which drifts from the price on screen, so the
+    multiple is always derived here instead and both tiles agree. A forecast loss has no
+    multiple to show.
+    """
+    px = safe_float(price)
+    eps = safe_float(eps_forward)
+    if px is None or eps is None or px <= 0 or eps <= 0:
+        return None
+    return px / eps
 
 
 def tickertape_name_query(base: str) -> str | None:
@@ -421,8 +439,9 @@ TRADINGVIEW_HEADERS = {
 }
 
 # Tickertape publishes no analyst estimates and its index stops before 2025's listings,
-# so this carries forward EPS/PE for every symbol and fills the rest of the panel for
-# the names Tickertape does not list. It answers plain JSON from any host.
+# so this carries forward EPS for every symbol and fills the rest of the panel for the
+# names Tickertape does not list. It answers plain JSON from a residential host but
+# refuses some cloud egress, so a refusal is silent and remembered for the process.
 TRADINGVIEW_COLUMNS = (
     "name",
     "close",
@@ -452,6 +471,11 @@ def tradingview_ticker(symbol: str) -> str | None:
     return f"{'BSE' if suffix == 'BO' else 'NSE'}:{base}"
 
 
+# Set once the scanner refuses this host, so a blocked deployment pays for one request
+# instead of one per symbol.
+_TRADINGVIEW_REFUSED = False
+
+
 def tradingview_scan(
     tickers: list[str],
     columns: tuple[str, ...],
@@ -459,6 +483,9 @@ def tradingview_scan(
     warnings: list[str],
 ) -> dict[str, dict[str, Any]]:
     """One scanner call, returning the rows keyed by the ticker asked for."""
+    global _TRADINGVIEW_REFUSED
+    if _TRADINGVIEW_REFUSED:
+        return {}
     body = {"symbols": {"tickers": list(tickers), "query": {"types": []}}, "columns": list(columns)}
     verify = ssl_verify != "off"
     try:
@@ -483,6 +510,10 @@ def tradingview_scan(
             timeout=25,
             verify=False,
         )
+    if response.status_code in {403, 429}:
+        # Blocked from this host; the panel simply goes without these fields.
+        _TRADINGVIEW_REFUSED = True
+        return {}
     if response.status_code != 200:
         raise RuntimeError(f"TradingView scan failed: HTTP {response.status_code}")
     rows: dict[str, dict[str, Any]] = {}
@@ -512,16 +543,12 @@ def tradingview_fundamentals(
             alternate.upper()
         )
     if not row:
-        warnings.append(f"TradingView has no listing matching {symbol}.")
         return None
 
-    close = safe_float(row.get("close"))
     eps_forward = safe_float(row.get("earnings_per_share_forecast_next_fy"))
-    forward_pe = close / eps_forward if close and eps_forward and eps_forward > 0 else None
     fundamentals: dict[str, Any] = {
         "market_cap": safe_float(row.get("market_cap_basic")),
         "trailing_pe": safe_float(row.get("price_earnings_ttm")),
-        "forward_pe": forward_pe,
         "price_to_book": safe_float(row.get("price_book_fq")),
         "dividend_yield": safe_float(row.get("dividends_yield")),  # already a percentage
         "return_on_equity": scale_or_none(row.get("return_on_equity"), 0.01),
@@ -1076,7 +1103,7 @@ def extract_fundamentals(
     price: float | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     warnings = warnings if warnings is not None else []
-    cache_key = symbol.upper()
+    cache_key = FUNDAMENTALS_CACHE_PREFIX + symbol.upper()
     if use_cache:
         cached, _ = cache_get("fundamentals", cache_key)
         if isinstance(cached, dict) and "fundamentals" in cached:
@@ -1109,9 +1136,10 @@ def extract_fundamentals(
     # Tickertape never carries consensus estimates, so every symbol gets them here, and
     # the rest of its fields also cover the listings Tickertape's index does not reach.
     try:
-        estimates = tradingview_fundamentals(symbol, ssl_verify, warnings)
-    except Exception as exc:
-        warnings.append(f"TradingView fundamentals failed. ({exc})")
+        # An optional enrichment source: a host it refuses just gets a partly filled panel,
+        # so its failures are not worth a warning on every stock.
+        estimates = tradingview_fundamentals(symbol, ssl_verify, [])
+    except Exception:
         estimates = None
     if estimates:
         company_name = company_name or str(estimates.get("company_name") or "")
@@ -1129,11 +1157,6 @@ def extract_fundamentals(
             forward_eps = None
         if forward_eps is not None:
             fundamentals["eps_forward"] = forward_eps
-
-    eps_forward = fundamentals.get("eps_forward")
-    if fundamentals.get("forward_pe") is None and price and eps_forward and eps_forward > 0:
-        # A loss-making forecast has no forward multiple to show.
-        fundamentals["forward_pe"] = price / eps_forward
 
     # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
     # outright, so it is consulted only when nothing else answered for this symbol.
@@ -1153,6 +1176,10 @@ def extract_fundamentals(
         )
 
     company_name = company_name or symbol
+
+    # One basis for both tiles, whatever answered: the analysed close divided by the very
+    # EPS the panel shows, so the multiple and the estimate beside it always agree.
+    fundamentals["forward_pe"] = forward_pe_from(price, fundamentals.get("eps_forward"))
 
     if any(value is not None for value in fundamentals.values()):
         cache_set(

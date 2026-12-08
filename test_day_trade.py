@@ -259,7 +259,9 @@ class FundamentalsCachingTest(unittest.TestCase):
             _, _, fund = sa.extract_fundamentals("FAKE.NS", self._ticker())
 
         self.assertTrue(all(value is None for value in fund.values()))
-        cached, _ = cache_db.cache_get("fundamentals", "FAKE.NS")
+        cached, _ = cache_db.cache_get(
+            "fundamentals", sa.FUNDAMENTALS_CACHE_PREFIX + "FAKE.NS"
+        )
         self.assertIsNone(cached)
 
     def test_a_full_fetch_is_still_cached(self):
@@ -279,7 +281,9 @@ class FundamentalsCachingTest(unittest.TestCase):
         self.assertEqual(name, "Fake Ltd")
         self.assertEqual(currency, "INR")
         self.assertEqual(fund["trailing_pe"], 20.0)
-        cached, _ = cache_db.cache_get("fundamentals", "FAKE.NS")
+        cached, _ = cache_db.cache_get(
+            "fundamentals", sa.FUNDAMENTALS_CACHE_PREFIX + "FAKE.NS"
+        )
         self.assertIsNotNone(cached)
         self.assertEqual(cached["fundamentals"]["return_on_equity"], 0.2)
 
@@ -338,7 +342,8 @@ class TradingViewFundamentalsTest(unittest.TestCase):
             source = sa.tradingview_fundamentals("RELIANCE.NS", "auto", [])
 
         fund = source["fundamentals"]
-        self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 69.518182, places=4)
+        # The multiple is derived by the caller from the panel's own close, not here.
+        self.assertNotIn("forward_pe", fund)
         self.assertAlmostEqual(fund["eps_forward"], 69.518182, places=4)
         self.assertAlmostEqual(fund["return_on_equity"], 0.0901473582, places=6)
         self.assertAlmostEqual(fund["debt_to_equity"], 42.91828497, places=4)
@@ -358,7 +363,7 @@ class TradingViewFundamentalsTest(unittest.TestCase):
 
         self.assertEqual(asked, ["BSE:RESPONIND", "NSE:RESPONIND"])
         self.assertIsNotNone(source)
-        self.assertIn("forward_pe", source["fundamentals"])
+        self.assertIn("eps_forward", source["fundamentals"])
 
     def test_stockanalysis_next_year_eps_is_parsed(self):
         page = (
@@ -388,6 +393,25 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertAlmostEqual(fund["eps_forward"], 73.30, places=2)
         self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 73.30, places=4)
 
+    def test_forward_pe_always_divides_the_panel_close_by_the_panel_eps(self):
+        # Every source reports its own multiple against its own close; the panel must show
+        # one that equals the price it displays over the EPS tile beside it.
+        self.assertAlmostEqual(sa.forward_pe_from(1333.0, 69.518182), 1333.0 / 69.518182)
+        self.assertIsNone(sa.forward_pe_from(1333.0, None))
+        self.assertIsNone(sa.forward_pe_from(None, 69.518182))
+        self.assertIsNone(sa.forward_pe_from(1333.0, -12.71))
+
+    def test_a_refused_scanner_is_quiet_and_not_asked_again(self):
+        refused = mock.Mock(status_code=403, text="")
+        with mock.patch.object(sa.requests, "post", return_value=refused) as post, \
+                mock.patch.object(sa, "_TRADINGVIEW_REFUSED", False):
+            warnings: list[str] = []
+            self.assertIsNone(sa.tradingview_fundamentals("RELIANCE.NS", "auto", warnings))
+            self.assertIsNone(sa.tradingview_fundamentals("TCS.NS", "auto", warnings))
+
+        self.assertEqual(warnings, [])
+        self.assertEqual(post.call_count, 1)  # the second symbol did not call it again
+
     def test_a_forecast_loss_leaves_forward_pe_empty(self):
         tickertape = {
             "company_name": "Swiggy",
@@ -411,15 +435,18 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         estimates = {
             "company_name": "",
             "currency": "INR",
-            "fundamentals": {"forward_pe": 21.6, "eps_forward": 3.68, "trailing_pe": 99.0},
+            # The source's own multiple is stale versus the close on screen and is ignored.
+            "fundamentals": {"forward_pe": 99.0, "eps_forward": 3.68, "trailing_pe": 99.0},
         }
         with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
                 mock.patch.object(sa, "tradingview_fundamentals", return_value=estimates), \
                 mock.patch.object(sa, "make_yfinance_ticker", side_effect=AssertionError("yahoo")):
-            name, _, fund = sa.extract_fundamentals("BAJAJHFL.NS", None, use_cache=False)
+            name, _, fund = sa.extract_fundamentals(
+                "BAJAJHFL.NS", None, use_cache=False, price=79.488
+            )
 
         self.assertEqual(name, "Bajaj Housing Finance")
-        self.assertEqual(fund["forward_pe"], 21.6)
+        self.assertAlmostEqual(fund["forward_pe"], 79.488 / 3.68, places=4)
         self.assertEqual(fund["eps_forward"], 3.68)
         self.assertEqual(fund["trailing_pe"], 23.6)  # the first source wins
 
