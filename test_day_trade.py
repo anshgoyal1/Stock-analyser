@@ -538,7 +538,9 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertAlmostEqual(source["fundamentals"]["eps_trailing"], 11.415254891536161, places=6)
         self.assertAlmostEqual(source["fundamentals"]["trailing_pe"], 81.65188472170372, places=6)
 
-    def test_a_ttm_eps_from_the_source_is_not_rewritten_by_the_panel_close(self):
+    def test_the_trailing_eps_is_kept_and_its_multiple_is_rebuilt_from_the_close(self):
+        # Tickertape's own 24.2 multiple was struck on its 932 snapshot price; the panel
+        # shows 942.45, so the multiple has to be the close over the EPS tile beside it.
         tickertape = {
             "company_name": "IndusInd Bank",
             "currency": "INR",
@@ -552,6 +554,48 @@ class TradingViewFundamentalsTest(unittest.TestCase):
             )
 
         self.assertAlmostEqual(fund["eps_trailing"], 38.515, places=6)
+        self.assertAlmostEqual(fund["trailing_pe"], 942.45 / 38.515, places=4)
+
+    def test_tradingviews_ttm_eps_replaces_tickertapes_lower_basis(self):
+        # COFORGE: Tickertape's TTM window gives 44.44, TradingView 50.95 and Yahoo 50.97.
+        tickertape = {
+            "company_name": "Coforge",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 50.675, "eps_trailing": 44.44},
+        }
+        estimates = {
+            "company_name": "",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 44.56, "eps_trailing": 50.95},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=estimates), \
+                mock.patch.object(sa, "stockanalysis_forward_estimate", return_value=None):
+            _, _, fund = sa.extract_fundamentals(
+                "COFORGE.NS", None, use_cache=False, price=2252.0
+            )
+
+        self.assertAlmostEqual(fund["eps_trailing"], 50.95, places=6)
+        self.assertAlmostEqual(fund["trailing_pe"], 2252.0 / 50.95, places=4)
+
+    def test_without_a_close_the_sources_own_trailing_multiple_is_kept(self):
+        tickertape = {
+            "company_name": "Fake Ltd",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 20.0, "eps_trailing": 10.0},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(sa, "stockanalysis_forward_estimate", return_value=None):
+            _, _, fund = sa.extract_fundamentals("FAKE.NS", None, use_cache=False)
+
+        self.assertEqual(fund["trailing_pe"], 20.0)
+
+    def test_the_trailing_multiple_needs_a_price_and_a_profit(self):
+        self.assertAlmostEqual(sa.trailing_pe_from(2266.0, 44.44), 2266.0 / 44.44)
+        self.assertIsNone(sa.trailing_pe_from(2266.0, None))
+        self.assertIsNone(sa.trailing_pe_from(None, 44.44))
+        self.assertIsNone(sa.trailing_pe_from(2266.0, -8.12))
 
     def test_forward_pe_always_divides_the_panel_close_by_the_panel_eps(self):
         # Every source reports its own multiple against its own close; the panel must show

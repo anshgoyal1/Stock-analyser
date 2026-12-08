@@ -221,9 +221,10 @@ FUNDAMENTAL_KEYS = (
     "eps_forward_note",
 )
 
-# Bumped whenever a cached payload's meaning changes. v6 stores the trailing EPS on the TTM
-# basis its multiple uses, so payloads holding a last-fiscal-year EPS are not reused.
-FUNDAMENTALS_CACHE_PREFIX = "v6:"
+# Bumped whenever a cached payload's meaning changes. v7 rebuilds the trailing PE from
+# the analysed close over the TTM EPS shown instead of a source's snapshot multiple,
+# preferring TradingView's TTM earnings when it answers.
+FUNDAMENTALS_CACHE_PREFIX = "v7:"
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -293,6 +294,15 @@ def scale_or_none(value: Any, factor: float) -> float | None:
     return None if number is None else number * factor
 
 
+def _multiple_from(price: Any, eps: Any) -> float | None:
+    """Close over the EPS shown beside it, or None when either cannot make a multiple."""
+    px = safe_float(price)
+    earnings = safe_float(eps)
+    if px is None or earnings is None or px <= 0 or earnings <= 0:
+        return None
+    return px / earnings
+
+
 def forward_pe_from(price: Any, eps_forward: Any) -> float | None:
     """Forward multiple on the panel's own basis: analysed close over the EPS shown.
 
@@ -300,11 +310,18 @@ def forward_pe_from(price: Any, eps_forward: Any) -> float | None:
     multiple is always derived here instead and both tiles agree. A forecast loss has no
     multiple to show.
     """
-    px = safe_float(price)
-    eps = safe_float(eps_forward)
-    if px is None or eps is None or px <= 0 or eps <= 0:
-        return None
-    return px / eps
+    return _multiple_from(price, eps_forward)
+
+
+def trailing_pe_from(price: Any, eps_trailing: Any) -> float | None:
+    """Trailing multiple on the same basis: analysed close over the TTM EPS shown.
+
+    Tickertape strikes ``ttmPe`` on its own snapshot close, so the tile drifted from the
+    price on screen (932 against a 940.35 close) and stopped agreeing with the EPS beside
+    it. Deriving it here reconciles the pair, and matches how the forward tiles are built.
+    A trailing loss has no multiple to show.
+    """
+    return _multiple_from(price, eps_trailing)
 
 
 def tickertape_name_query(base: str) -> str | None:
@@ -1214,7 +1231,14 @@ def extract_fundamentals(
         estimates = None
     if estimates:
         company_name = company_name or str(estimates.get("company_name") or "")
-        for key, value in (estimates.get("fundamentals") or {}).items():
+        estimate_fields = estimates.get("fundamentals") or {}
+        # TradingView's TTM EPS tracks Yahoo's own trailing figure across the desk, while
+        # Tickertape's TTM window ran under it for a few names (COFORGE 44.44 against
+        # 50.95, M&M 161.35 against 172.66), so its TTM earnings replace Tickertape's
+        # whenever the scanner answers. Everything else still only fills a gap.
+        if estimate_fields.get("eps_trailing") is not None:
+            fundamentals["eps_trailing"] = estimate_fields["eps_trailing"]
+        for key, value in estimate_fields.items():
             if fundamentals.get(key) is None:
                 fundamentals[key] = value
 
@@ -1268,8 +1292,12 @@ def extract_fundamentals(
 
     company_name = company_name or symbol
 
-    # One basis for both tiles, whatever answered: the analysed close divided by the very
-    # EPS the panel shows, so the multiple and the estimate beside it always agree.
+    # One basis for each pair, whatever answered: the analysed close divided by the very
+    # EPS the panel shows, so the multiple and the earnings beside it always agree. A
+    # source's own multiple is kept only when no close or EPS is there to rebuild it.
+    reconciled_trailing_pe = trailing_pe_from(price, fundamentals.get("eps_trailing"))
+    if reconciled_trailing_pe is not None:
+        fundamentals["trailing_pe"] = reconciled_trailing_pe
     fundamentals["forward_pe"] = forward_pe_from(price, fundamentals.get("eps_forward"))
 
     if any(value is not None for value in fundamentals.values()):
