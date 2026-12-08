@@ -114,18 +114,6 @@ def fmt_pct(value: float | None, digits: int = 2) -> str:
     return f"{value * 100:.{digits}f}%"
 
 
-def yahoo_value(value: Any) -> Any:
-    if isinstance(value, dict) and "raw" in value:
-        return value["raw"]
-    return value
-
-
-def yahoo_percent(value: Any) -> float | None:
-    """Turn a Yahoo fraction (0.004 = 0.4%) into the percent yfinance's .info reports."""
-    raw = safe_float(yahoo_value(value))
-    return None if raw is None else raw * 100
-
-
 def yahoo_get_json(
     url: str,
     params: dict[str, Any] | None,
@@ -200,103 +188,224 @@ def yahoo_get_text(
         return response.text
 
 
-# The crumb only works with the cookie jar that issued it, so one session is shared
-# and its crumb reused for a while rather than fetched ahead of every summary call.
-_YAHOO_QUOTE_SESSION = requests.Session()
-_YAHOO_CRUMB: dict[str, Any] = {"value": "", "expires_at": 0.0}
-YAHOO_CRUMB_TTL_SECONDS = 1800
+TICKERTAPE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Referer": "https://www.tickertape.in/",
+    "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+}
+
+FUNDAMENTAL_KEYS = (
+    "market_cap",
+    "trailing_pe",
+    "forward_pe",
+    "price_to_book",
+    "dividend_yield",
+    "return_on_equity",
+    "return_on_assets",
+    "debt_to_equity",
+    "current_ratio",
+    "profit_margin",
+    "operating_margin",
+    "revenue_growth",
+    "earnings_growth",
+    "book_value",
+    "eps_trailing",
+    "eps_forward",
+)
+
+# What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
+# refuses some cloud hosts, so this only ever supplements the primary source.
+YFINANCE_INFO_FIELDS = {
+    "market_cap": "marketCap",
+    "trailing_pe": "trailingPE",
+    "forward_pe": "forwardPE",
+    "price_to_book": "priceToBook",
+    "dividend_yield": "dividendYield",
+    "return_on_equity": "returnOnEquity",
+    "return_on_assets": "returnOnAssets",
+    "debt_to_equity": "debtToEquity",
+    "current_ratio": "currentRatio",
+    "profit_margin": "profitMargins",
+    "operating_margin": "operatingMargins",
+    "revenue_growth": "revenueGrowth",
+    "earnings_growth": "earningsGrowth",
+    "book_value": "bookValue",
+    "eps_trailing": "trailingEps",
+    "eps_forward": "forwardEps",
+}
 
 
-def _yahoo_session_get(
-    session: requests.Session,
+def tickertape_get(
     url: str,
     params: dict[str, Any] | None,
     ssl_verify: str,
     warnings: list[str],
 ) -> requests.Response:
-    """GET through a shared session, retrying without certificate checks in auto mode."""
+    """GET from Tickertape, retrying without certificate checks in auto mode."""
     verify = ssl_verify != "off"
     try:
-        return session.get(url, params=params, headers=YAHOO_HEADERS, timeout=15, verify=verify)
+        return requests.get(
+            url, params=params, headers=TICKERTAPE_HEADERS, timeout=25, verify=verify
+        )
     except requests.exceptions.SSLError:
         if ssl_verify != "auto":
             raise
         warnings.append(
-            "SSL certificate verification failed for Yahoo Finance; retried with "
-            "verification disabled for this request."
+            "SSL certificate verification failed for Tickertape; retried with it disabled."
         )
         requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
-        return session.get(url, params=params, headers=YAHOO_HEADERS, timeout=15, verify=False)
-
-
-def yahoo_crumb(ssl_verify: str, warnings: list[str]) -> str:
-    """Return Yahoo's quoteSummary crumb, priming the cookies it belongs to first.
-
-    quoteSummary answers 401 unless a request carries both a Yahoo cookie and the
-    crumb issued for that cookie, so the cookies are primed and the crumb is read
-    back through the same session. Sharing the crumb across threads is deliberate:
-    a doubled fetch at worst wastes one request, and a stale crumb is caught by the
-    401 retry in fetch_quote_summary().
-    """
-    if _YAHOO_CRUMB["value"] and time.time() < _YAHOO_CRUMB["expires_at"]:
-        return str(_YAHOO_CRUMB["value"])
-    # fc.yahoo.com answers 404 but still sets the consent/A1 cookies the crumb needs.
-    _yahoo_session_get(_YAHOO_QUOTE_SESSION, "https://fc.yahoo.com", None, ssl_verify, warnings)
-    response = _yahoo_session_get(
-        _YAHOO_QUOTE_SESSION,
-        "https://query1.finance.yahoo.com/v1/test/getcrumb",
-        None,
-        ssl_verify,
-        warnings,
-    )
-    crumb = (response.text or "").strip()
-    if response.status_code != 200 or not crumb or "<" in crumb or len(crumb) > 32:
-        raise RuntimeError(
-            f"Yahoo did not issue a quoteSummary crumb (HTTP {response.status_code})."
+        return requests.get(
+            url, params=params, headers=TICKERTAPE_HEADERS, timeout=25, verify=False
         )
-    _YAHOO_CRUMB["value"] = crumb
-    _YAHOO_CRUMB["expires_at"] = time.time() + YAHOO_CRUMB_TTL_SECONDS
-    return crumb
 
 
-def fetch_quote_summary(
-    symbol: str,
-    modules: list[str],
+def divide_or_none(numerator: Any, denominator: Any) -> float | None:
+    num = safe_float(numerator)
+    den = safe_float(denominator)
+    if num is None or den is None or den == 0:
+        return None
+    return num / den
+
+
+def growth_or_none(previous: Any, current: Any) -> float | None:
+    prev = safe_float(previous)
+    cur = safe_float(current)
+    if prev is None or cur is None or prev == 0:
+        return None
+    return (cur - prev) / abs(prev)
+
+
+def tickertape_name_query(base: str) -> str | None:
+    """A company-name word to search when the ticker is too short for Tickertape."""
+    for hit in fuzzy_search_stocks(base, limit=6, include_remote=False):
+        if str(hit.get("symbol") or "").split(".")[0].upper() != base:
+            continue
+        for word in re.split(r"[^A-Za-z0-9]+", str(hit.get("name") or "")):
+            if len(word) >= 3:
+                return word
+    return None
+
+
+def tickertape_sid(symbol: str, ssl_verify: str, warnings: list[str]) -> str | None:
+    """Resolve an NSE/BSE symbol to Tickertape's id (RELIANCE -> RELI).
+
+    Tickertape rejects search text shorter than three characters, so a ticker such
+    as LT is searched by company name (Larsen) and then matched on the ticker.
+    """
+    base = symbol.split(".")[0].upper()
+    query = base if len(base) >= 3 else tickertape_name_query(base)
+    if not query:
+        return None
+    response = tickertape_get(
+        "https://api.tickertape.in/search", {"text": query, "types": "stock"}, ssl_verify, warnings
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Tickertape search failed: HTTP {response.status_code}")
+    for item in (response.json().get("data") or {}).get("stocks") or []:
+        if str(item.get("ticker") or "").upper() == base:
+            sid = str(item.get("sid") or "").strip()
+            if sid:
+                return sid
+    return None
+
+
+def tickertape_statement_ratios(
+    slug: str,
     ssl_verify: str,
     warnings: list[str],
-) -> dict[str, Any]:
-    """Fetch quoteSummary modules authenticated with Yahoo's cookie and crumb."""
-    url = f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{symbol}"
-    for attempt in (1, 2):
-        crumb = yahoo_crumb(ssl_verify, warnings)
-        response = _yahoo_session_get(
-            _YAHOO_QUOTE_SESSION,
-            url,
-            {"modules": ",".join(modules), "crumb": crumb},
-            ssl_verify,
-            warnings,
+) -> dict[str, float | None]:
+    """Ratios Tickertape publishes only inside its annual statements payload."""
+    if not slug:
+        return {}
+    response = tickertape_get(
+        f"https://www.tickertape.in/{slug.strip('/')}", None, ssl_verify, warnings
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Tickertape company page failed: HTTP {response.status_code}")
+    match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', response.text, re.S)
+    if not match:
+        raise RuntimeError("Tickertape company page carried no __NEXT_DATA__ payload.")
+    props = (json.loads(match.group(1)).get("props") or {}).get("pageProps") or {}
+
+    income = (props.get("income-normal-annual") or [{}])[-1]
+    balance = (props.get("balancesheet-normal-annual") or [{}])[-1]
+    revenue = income.get("incTrev")
+    net_income = income.get("incNinc")
+
+    leverage = divide_or_none(balance.get("balTdeb"), balance.get("balTeq"))
+    if leverage is not None:
+        leverage *= 100  # shown as a percentage, like every other source
+
+    years = [
+        row
+        for row in (
+            ((props.get("securitySummary") or {}).get("financialSummary") or {})
+            .get("fiscalYearToData")
+            or []
         )
-        if response.status_code == 401 and attempt == 1:
-            # The held crumb no longer matches the session's cookies; ask for a fresh one.
-            _YAHOO_CRUMB["value"] = ""
-            _YAHOO_CRUMB["expires_at"] = 0.0
-            continue
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"Yahoo quoteSummary request failed: HTTP {response.status_code} {response.reason}"
-            )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise RuntimeError("Yahoo quoteSummary returned non-JSON content.") from exc
-        results = (payload.get("quoteSummary") or {}).get("result") or []
-        if not results:
-            error = ((payload.get("quoteSummary") or {}).get("error") or {}).get("description")
-            if error:
-                warnings.append(f"Yahoo quoteSummary reported: {error}.")
-            return {}
-        return results[0]
-    return {}
+        if isinstance(row, dict)
+    ]
+    years.sort(key=lambda row: safe_float(row.get("year")) or 0)
+    revenue_growth = earnings_growth = None
+    if len(years) >= 2:
+        revenue_growth = growth_or_none(years[-2].get("revenue"), years[-1].get("revenue"))
+        earnings_growth = growth_or_none(years[-2].get("profit"), years[-1].get("profit"))
+
+    return {
+        "current_ratio": divide_or_none(balance.get("balTca"), balance.get("balTcl")),
+        "debt_to_equity": leverage,
+        "profit_margin": divide_or_none(net_income, revenue),
+        "operating_margin": divide_or_none(income.get("incPbi"), revenue),
+        "return_on_assets": divide_or_none(net_income, balance.get("balTota")),
+        "revenue_growth": revenue_growth,
+        "earnings_growth": earnings_growth,
+    }
+
+
+def tickertape_fundamentals(
+    symbol: str,
+    ssl_verify: str,
+    warnings: list[str],
+) -> dict[str, Any] | None:
+    """Fundamentals from Tickertape, which answers plain HTTP from cloud hosts.
+
+    Returns None when the symbol is not listed there, so the caller can fall back.
+    """
+    sid = tickertape_sid(symbol, ssl_verify, warnings)
+    if not sid:
+        warnings.append(f"Tickertape has no listing matching {symbol}.")
+        return None
+    response = tickertape_get(
+        f"https://api.tickertape.in/stocks/info/{sid}", None, ssl_verify, warnings
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Tickertape company info failed: HTTP {response.status_code}")
+    data = response.json().get("data") or {}
+    info = data.get("info") or {}
+    ratios = data.get("ratios") or {}
+
+    market_cap = safe_float(ratios.get("marketCap"))
+    roe = safe_float(ratios.get("roe"))
+    tickertape_only: dict[str, Any] = {
+        "market_cap": market_cap * 1e7 if market_cap is not None else None,  # crore -> rupees
+        "trailing_pe": safe_float(ratios.get("ttmPe")) or safe_float(ratios.get("pe")),
+        "price_to_book": safe_float(ratios.get("pbr")),
+        "dividend_yield": safe_float(ratios.get("divYield")),  # already a percentage
+        "return_on_equity": roe / 100 if roe is not None else None,
+        "book_value": safe_float(ratios.get("bps")),
+        "eps_trailing": safe_float(ratios.get("eps")),
+    }
+    tickertape_only.update(
+        tickertape_statement_ratios(str(data.get("slug") or ""), ssl_verify, warnings)
+    )
+    return {
+        "company_name": str(info.get("name") or symbol),
+        "currency": "INR",
+        "fundamentals": tickertape_only,
+    }
 
 
 def make_yfinance_ticker(symbol: str, ssl_verify: str, warnings: list[str]) -> yf.Ticker:
@@ -797,81 +906,45 @@ def extract_fundamentals(
                 cached["fundamentals"],
             )
 
-    if ticker is None:
-        ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)
-
-    info = {}
-    modules: dict[str, Any] = {}
+    fundamentals: dict[str, Any] = {key: None for key in FUNDAMENTAL_KEYS}
+    company_name = ""
+    currency = "INR"
 
     try:
-        info = ticker.info or {}
+        primary = tickertape_fundamentals(symbol, ssl_verify, warnings)
     except Exception as exc:
-        warnings.append(f"yfinance fundamentals fallback failed. ({exc})")
-        info = {}
+        warnings.append(f"Tickertape fundamentals failed. ({exc})")
+        primary = None
+    if primary:
+        company_name = str(primary.get("company_name") or "")
+        currency = str(primary.get("currency") or "INR")
+        fundamentals.update(
+            {
+                key: value
+                for key, value in (primary.get("fundamentals") or {}).items()
+                if value is not None
+            }
+        )
 
-    needs_quote_summary = not any(
-        info.get(key)
-        for key in [
-            "marketCap",
-            "trailingPE",
-            "forwardPE",
-            "priceToBook",
-            "returnOnEquity",
-            "profitMargins",
-        ]
-    )
+    # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
+    # outright, so it is consulted only when Tickertape has nothing for this symbol.
+    if not any(value is not None for value in fundamentals.values()):
+        if ticker is None:
+            ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)
+        try:
+            info = ticker.info or {}
+        except Exception as exc:
+            warnings.append(f"yfinance fundamentals fallback failed. ({exc})")
+            info = {}
+        for key, info_key in YFINANCE_INFO_FIELDS.items():
+            if fundamentals.get(key) is None:
+                fundamentals[key] = safe_float(info.get(info_key))
+        company_name = company_name or str(
+            info.get("longName") or info.get("shortName") or info.get("displayName") or ""
+        )
 
-    try:
-        if needs_quote_summary:
-            modules = fetch_quote_summary(
-                symbol,
-                ["price", "summaryDetail", "defaultKeyStatistics", "financialData"],
-                ssl_verify,
-                warnings,
-            )
-    except Exception as exc:
-        warnings.append(f"Fundamentals endpoint failed; used yfinance fallback where possible. ({exc})")
+    company_name = company_name or symbol
 
-    price = modules.get("price") or {}
-    summary = modules.get("summaryDetail") or {}
-    stats = modules.get("defaultKeyStatistics") or {}
-    financial = modules.get("financialData") or {}
-
-    def pick(*values: Any) -> float | None:
-        for value in values:
-            out = safe_float(yahoo_value(value))
-            if out is not None:
-                return out
-        return None
-
-    company_name = str(
-        yahoo_value(price.get("longName"))
-        or yahoo_value(price.get("shortName"))
-        or info.get("longName")
-        or info.get("shortName")
-        or info.get("displayName")
-        or ticker.ticker
-    )
-    currency = str(yahoo_value(price.get("currency")) or info.get("currency") or "INR")
-
-    fundamentals = {
-        "market_cap": pick(price.get("marketCap"), summary.get("marketCap"), info.get("marketCap")),
-        "trailing_pe": pick(summary.get("trailingPE"), stats.get("trailingPE"), info.get("trailingPE")),
-        "forward_pe": pick(summary.get("forwardPE"), stats.get("forwardPE"), info.get("forwardPE")),
-        "price_to_book": pick(stats.get("priceToBook"), info.get("priceToBook")),
-        "dividend_yield": pick(yahoo_percent(summary.get("dividendYield")), info.get("dividendYield")),
-        "return_on_equity": pick(financial.get("returnOnEquity"), info.get("returnOnEquity")),
-        "return_on_assets": pick(financial.get("returnOnAssets"), info.get("returnOnAssets")),
-        "debt_to_equity": pick(financial.get("debtToEquity"), info.get("debtToEquity")),
-        "current_ratio": pick(financial.get("currentRatio"), info.get("currentRatio")),
-        "profit_margin": pick(financial.get("profitMargins"), info.get("profitMargins")),
-        "operating_margin": pick(financial.get("operatingMargins"), info.get("operatingMargins")),
-        "revenue_growth": pick(financial.get("revenueGrowth"), info.get("revenueGrowth")),
-        "earnings_growth": pick(financial.get("earningsGrowth"), info.get("earningsGrowth")),
-        "book_value": pick(stats.get("bookValue"), info.get("bookValue")),
-        "eps_trailing": pick(stats.get("trailingEps"), info.get("trailingEps")),
-        "eps_forward": pick(stats.get("forwardEps"), info.get("forwardEps")),
-    }
     if any(value is not None for value in fundamentals.values()):
         cache_set(
             "fundamentals",

@@ -255,7 +255,7 @@ class FundamentalsCachingTest(unittest.TestCase):
         return ticker
 
     def test_all_empty_fundamentals_are_not_cached(self):
-        with mock.patch.object(sa, "fetch_quote_summary", side_effect=RuntimeError("HTTP 401")):
+        with mock.patch.object(sa, "tickertape_fundamentals", side_effect=RuntimeError("HTTP 503")):
             _, _, fund = sa.extract_fundamentals("FAKE.NS", self._ticker())
 
         self.assertTrue(all(value is None for value in fund.values()))
@@ -263,20 +263,52 @@ class FundamentalsCachingTest(unittest.TestCase):
         self.assertIsNone(cached)
 
     def test_a_full_fetch_is_still_cached(self):
-        modules = {
-            "price": {"longName": "Fake Ltd", "currency": "INR", "marketCap": {"raw": 1e10}},
-            "summaryDetail": {"trailingPE": {"raw": 20.0}, "forwardPE": {"raw": 18.0}},
-            "defaultKeyStatistics": {"priceToBook": {"raw": 2.0}, "trailingEps": {"raw": 50.0}},
-            "financialData": {"returnOnEquity": {"raw": 0.2}, "profitMargins": {"raw": 0.15}},
+        source = {
+            "company_name": "Fake Ltd",
+            "currency": "INR",
+            "fundamentals": {
+                "market_cap": 1e10,
+                "trailing_pe": 20.0,
+                "return_on_equity": 0.2,
+                "dividend_yield": 0.45,
+            },
         }
-        with mock.patch.object(sa, "fetch_quote_summary", return_value=modules):
-            name, _, fund = sa.extract_fundamentals("FAKE.NS", self._ticker())
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=source):
+            name, currency, fund = sa.extract_fundamentals("FAKE.NS", self._ticker())
 
         self.assertEqual(name, "Fake Ltd")
+        self.assertEqual(currency, "INR")
         self.assertEqual(fund["trailing_pe"], 20.0)
         cached, _ = cache_db.cache_get("fundamentals", "FAKE.NS")
         self.assertIsNotNone(cached)
         self.assertEqual(cached["fundamentals"]["return_on_equity"], 0.2)
+
+
+class TickertapeSidTest(unittest.TestCase):
+    """Tickertape's search refuses text under three characters, so LT needs a name."""
+
+    @staticmethod
+    def _response(payload: dict) -> mock.Mock:
+        response = mock.Mock()
+        response.status_code = 200
+        response.json.return_value = payload
+        return response
+
+    def test_a_two_letter_ticker_is_searched_by_company_name(self):
+        payload = {"data": {"stocks": [{"ticker": "LT", "sid": "LART"}]}}
+        with mock.patch.object(sa, "tickertape_get", return_value=self._response(payload)) as get:
+            sid = sa.tickertape_sid("LT.NS", "auto", [])
+
+        self.assertEqual(sid, "LART")
+        self.assertEqual(get.call_args[0][1]["text"], "Larsen")
+
+    def test_a_three_letter_ticker_is_still_searched_directly(self):
+        payload = {"data": {"stocks": [{"ticker": "BEL", "sid": "BAEL"}]}}
+        with mock.patch.object(sa, "tickertape_get", return_value=self._response(payload)) as get:
+            sid = sa.tickertape_sid("BEL.NS", "auto", [])
+
+        self.assertEqual(sid, "BAEL")
+        self.assertEqual(get.call_args[0][1]["text"], "BEL")
 
 
 class BackupRoundTripTest(unittest.TestCase):
