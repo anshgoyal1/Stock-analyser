@@ -278,6 +278,12 @@ def growth_or_none(previous: Any, current: Any) -> float | None:
     return (cur - prev) / abs(prev)
 
 
+def scale_or_none(value: Any, factor: float) -> float | None:
+    """Rebase a ratio between the percent and fraction each source reports."""
+    number = safe_float(value)
+    return None if number is None else number * factor
+
+
 def tickertape_name_query(base: str) -> str | None:
     """A company-name word to search when the ticker is too short for Tickertape."""
     for hit in fuzzy_search_stocks(base, limit=6, include_remote=False):
@@ -405,6 +411,135 @@ def tickertape_fundamentals(
         "company_name": str(info.get("name") or symbol),
         "currency": "INR",
         "fundamentals": tickertape_only,
+    }
+
+
+TRADINGVIEW_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Origin": "https://www.tradingview.com",
+    "Referer": "https://www.tradingview.com/",
+}
+
+# Tickertape publishes no analyst estimates and its index stops before 2025's listings,
+# so this carries forward EPS/PE for every symbol and fills the rest of the panel for
+# the names Tickertape does not list. It answers plain JSON from any host.
+TRADINGVIEW_COLUMNS = (
+    "name",
+    "close",
+    "market_cap_basic",
+    "price_earnings_ttm",
+    "price_book_fq",
+    "dividends_yield",
+    "return_on_equity",
+    "return_on_assets",
+    "debt_to_equity",
+    "current_ratio",
+    "net_margin",
+    "operating_margin",
+    "total_revenue_yoy_growth_fy",
+    "book_value_per_share_fq",
+    "earnings_per_share_diluted_ttm",
+    "earnings_per_share_forecast_next_fy",
+)
+
+
+def tradingview_ticker(symbol: str) -> str | None:
+    """Map an NSE/BSE symbol onto TradingView's exchange-prefixed ticker."""
+    base = symbol.split(".")[0].upper()
+    if not base or base.startswith("^"):
+        return None
+    suffix = symbol.split(".")[-1].upper() if "." in symbol else "NS"
+    return f"{'BSE' if suffix == 'BO' else 'NSE'}:{base}"
+
+
+def tradingview_scan(
+    tickers: list[str],
+    columns: tuple[str, ...],
+    ssl_verify: str,
+    warnings: list[str],
+) -> dict[str, dict[str, Any]]:
+    """One scanner call, returning the rows keyed by the ticker asked for."""
+    body = {"symbols": {"tickers": list(tickers), "query": {"types": []}}, "columns": list(columns)}
+    verify = ssl_verify != "off"
+    try:
+        response = requests.post(
+            "https://scanner.tradingview.com/india/scan",
+            json=body,
+            headers=TRADINGVIEW_HEADERS,
+            timeout=25,
+            verify=verify,
+        )
+    except requests.exceptions.SSLError:
+        if ssl_verify != "auto":
+            raise
+        warnings.append(
+            "SSL certificate verification failed for TradingView; retried with it disabled."
+        )
+        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
+        response = requests.post(
+            "https://scanner.tradingview.com/india/scan",
+            json=body,
+            headers=TRADINGVIEW_HEADERS,
+            timeout=25,
+            verify=False,
+        )
+    if response.status_code != 200:
+        raise RuntimeError(f"TradingView scan failed: HTTP {response.status_code}")
+    rows: dict[str, dict[str, Any]] = {}
+    for row in (response.json() or {}).get("data") or []:
+        values = row.get("d") or []
+        rows[str(row.get("s") or "").upper()] = dict(zip(columns, values))
+    return rows
+
+
+def tradingview_fundamentals(
+    symbol: str,
+    ssl_verify: str,
+    warnings: list[str],
+) -> dict[str, Any] | None:
+    """Fundamentals and consensus estimates, or None when it does not list the symbol."""
+    ticker_symbol = tradingview_ticker(symbol)
+    if not ticker_symbol:
+        return None
+    row = tradingview_scan([ticker_symbol], TRADINGVIEW_COLUMNS, ssl_verify, warnings).get(
+        ticker_symbol.upper()
+    )
+    if not row:
+        # A company quoted on only one exchange still answers under its own prefix.
+        swap = "BSE:" if ticker_symbol.startswith("NSE:") else "NSE:"
+        alternate = swap + ticker_symbol.split(":", 1)[1]
+        row = tradingview_scan([alternate], TRADINGVIEW_COLUMNS, ssl_verify, warnings).get(
+            alternate.upper()
+        )
+    if not row:
+        warnings.append(f"TradingView has no listing matching {symbol}.")
+        return None
+
+    close = safe_float(row.get("close"))
+    eps_forward = safe_float(row.get("earnings_per_share_forecast_next_fy"))
+    forward_pe = close / eps_forward if close and eps_forward and eps_forward > 0 else None
+    fundamentals: dict[str, Any] = {
+        "market_cap": safe_float(row.get("market_cap_basic")),
+        "trailing_pe": safe_float(row.get("price_earnings_ttm")),
+        "forward_pe": forward_pe,
+        "price_to_book": safe_float(row.get("price_book_fq")),
+        "dividend_yield": safe_float(row.get("dividends_yield")),  # already a percentage
+        "return_on_equity": scale_or_none(row.get("return_on_equity"), 0.01),
+        "return_on_assets": scale_or_none(row.get("return_on_assets"), 0.01),
+        "debt_to_equity": scale_or_none(row.get("debt_to_equity"), 100),  # shown as a percentage
+        "current_ratio": safe_float(row.get("current_ratio")),
+        "profit_margin": scale_or_none(row.get("net_margin"), 0.01),
+        "operating_margin": scale_or_none(row.get("operating_margin"), 0.01),
+        "revenue_growth": scale_or_none(row.get("total_revenue_yoy_growth_fy"), 0.01),
+        "earnings_growth": None,
+        "book_value": safe_float(row.get("book_value_per_share_fq")),
+        "eps_trailing": safe_float(row.get("earnings_per_share_diluted_ttm")),
+        "eps_forward": eps_forward,
+    }
+    return {
+        "company_name": "",
+        "currency": "INR",
+        "fundamentals": {k: v for k, v in fundamentals.items() if v is not None},
     }
 
 
@@ -926,8 +1061,21 @@ def extract_fundamentals(
             }
         )
 
+    # Tickertape never carries consensus estimates, so every symbol gets them here, and
+    # the rest of its fields also cover the listings Tickertape's index does not reach.
+    try:
+        estimates = tradingview_fundamentals(symbol, ssl_verify, warnings)
+    except Exception as exc:
+        warnings.append(f"TradingView fundamentals failed. ({exc})")
+        estimates = None
+    if estimates:
+        company_name = company_name or str(estimates.get("company_name") or "")
+        for key, value in (estimates.get("fundamentals") or {}).items():
+            if fundamentals.get(key) is None:
+                fundamentals[key] = value
+
     # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
-    # outright, so it is consulted only when Tickertape has nothing for this symbol.
+    # outright, so it is consulted only when nothing else answered for this symbol.
     if not any(value is not None for value in fundamentals.values()):
         if ticker is None:
             ticker = make_yfinance_ticker(symbol, ssl_verify, warnings)

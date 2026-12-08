@@ -311,6 +311,77 @@ class TickertapeSidTest(unittest.TestCase):
         self.assertEqual(get.call_args[0][1]["text"], "BEL")
 
 
+class TradingViewFundamentalsTest(unittest.TestCase):
+    """Tickertape has no consensus estimates, so these come from TradingView."""
+
+    ROW = {
+        "name": "RELIANCE",
+        "close": 1333.0,
+        "market_cap_basic": 18147134882812.0,
+        "price_earnings_ttm": 21.97,
+        "price_book_fq": 1.91,
+        "dividends_yield": 0.4489,
+        "return_on_equity": 9.01473581587147,
+        "return_on_assets": 3.80669446930548,
+        "debt_to_equity": 0.42918284971262305,
+        "current_ratio": 1.13495151528144,
+        "net_margin": 6.84801836146295,
+        "operating_margin": 11.2129524375059,
+        "total_revenue_yoy_growth_fy": 9.654971853513636,
+        "book_value_per_share_fq": 697.85266,
+        "earnings_per_share_diluted_ttm": 60.675,
+        "earnings_per_share_forecast_next_fy": 69.518182,
+    }
+
+    def test_estimates_are_rebased_into_the_panels_units(self):
+        with mock.patch.object(sa, "tradingview_scan", return_value={"NSE:RELIANCE": self.ROW}):
+            source = sa.tradingview_fundamentals("RELIANCE.NS", "auto", [])
+
+        fund = source["fundamentals"]
+        self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 69.518182, places=4)
+        self.assertAlmostEqual(fund["eps_forward"], 69.518182, places=4)
+        self.assertAlmostEqual(fund["return_on_equity"], 0.0901473582, places=6)
+        self.assertAlmostEqual(fund["debt_to_equity"], 42.91828497, places=4)
+        self.assertAlmostEqual(fund["profit_margin"], 0.06848018, places=6)
+        self.assertAlmostEqual(fund["dividend_yield"], 0.4489, places=4)  # already a percent
+
+    def test_a_bse_listing_falls_back_to_its_other_exchange(self):
+        asked = []
+
+        def scan(tickers, columns, ssl_verify, warnings):
+            asked.append(tickers[0])
+            # Only the NSE row exists, so the BSE-quoted symbol has to try both.
+            return {tickers[0]: self.ROW} if tickers[0] == "NSE:RESPONIND" else {}
+
+        with mock.patch.object(sa, "tradingview_scan", side_effect=scan):
+            source = sa.tradingview_fundamentals("RESPONIND.BO", "auto", [])
+
+        self.assertEqual(asked, ["BSE:RESPONIND", "NSE:RESPONIND"])
+        self.assertIsNotNone(source)
+        self.assertIn("forward_pe", source["fundamentals"])
+
+    def test_tickertape_gaps_are_filled_without_calling_yahoo(self):
+        tickertape = {
+            "company_name": "Bajaj Housing Finance",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 23.6, "price_to_book": 2.7},
+        }
+        estimates = {
+            "company_name": "",
+            "currency": "INR",
+            "fundamentals": {"forward_pe": 21.6, "eps_forward": 3.68, "trailing_pe": 99.0},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=estimates), \
+                mock.patch.object(sa, "make_yfinance_ticker", side_effect=AssertionError("yahoo")):
+            name, _, fund = sa.extract_fundamentals("BAJAJHFL.NS", None, use_cache=False)
+
+        self.assertEqual(name, "Bajaj Housing Finance")
+        self.assertEqual(fund["forward_pe"], 21.6)
+        self.assertEqual(fund["eps_forward"], 3.68)
+        self.assertEqual(fund["trailing_pe"], 23.6)  # the first source wins
+
+
 class BackupRoundTripTest(unittest.TestCase):
     """A redeploy wipes data/, so export and restore have to survive it exactly."""
 
