@@ -253,6 +253,9 @@ function metric(label, value, tone = "", note = "") {
 // Names the fiscal year the forward estimate covers, so the Forward PE and Forward EPS
 // tiles never leave the reader guessing which year's consensus they are priced on.
 function forwardEstimateNote(fund) {
+  // A forecast quoted in another currency is not shown at all (INFY's estimates are in
+  // USD), so the blank tiles carry the reason instead of silently reading N/A.
+  if (fund.eps_forward_note) return fund.eps_forward_note;
   const period = fund.eps_forward_period;
   if (!period || fund.eps_forward === null || fund.eps_forward === undefined) return "";
   return `${period} estimate`;

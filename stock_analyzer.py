@@ -216,11 +216,14 @@ FUNDAMENTAL_KEYS = (
     "eps_forward",
     # The fiscal year the forward EPS (and therefore the forward PE) refers to, e.g. FY2027E.
     "eps_forward_period",
+    # Set instead of the two fields above when the forecast is quoted in another currency,
+    # so the panel can say why the forward tiles are blank (INFY publishes in USD).
+    "eps_forward_note",
 )
 
-# Bumped whenever a cached payload's meaning changes. v4 records which fiscal year the
-# forward estimate covers, so payloads without that label are not reused.
-FUNDAMENTALS_CACHE_PREFIX = "v4:"
+# Bumped whenever a cached payload's meaning changes. v5 blanks a forecast whose currency
+# does not match the quote, so payloads holding a dollar EPS for a rupee price are not reused.
+FUNDAMENTALS_CACHE_PREFIX = "v5:"
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -593,6 +596,17 @@ def stockanalysis_estimate_period(html: str) -> str | None:
     return f"FY{match.group(1)}E" if match else None
 
 
+def stockanalysis_estimate_currency(html: str) -> str | None:
+    """The currency the forecast page's estimate column is quoted in.
+
+    The page's embedded payload splits its currencies: price and dividend follow the
+    listing while ``financial`` is what the forecast table uses. INFY's NSE page reports
+    ``financial:"USD"``, so its EPS card is a dollar figure even though the quote is rupees.
+    """
+    match = re.search(r'curr:\{[^{}]*?financial:\s*"([A-Z]{3})"', html)
+    return match.group(1) if match else None
+
+
 def stockanalysis_get(url: str, ssl_verify: str, warnings: list[str]) -> requests.Response:
     """GET a stockanalysis.com page, retrying without certificate checks in auto mode."""
     verify = ssl_verify != "off"
@@ -657,7 +671,11 @@ def stockanalysis_forward_estimate(
     eps = safe_float(match.group(1).replace(",", ""))
     if eps is None:
         return None
-    return {"eps": eps, "period": stockanalysis_estimate_period(response.text)}
+    return {
+        "eps": eps,
+        "period": stockanalysis_estimate_period(response.text),
+        "currency": stockanalysis_estimate_currency(response.text),
+    }
 
 
 def make_yfinance_ticker(symbol: str, ssl_verify: str, warnings: list[str]) -> yf.Ticker:
@@ -1202,9 +1220,27 @@ def extract_fundamentals(
             warnings.append(f"stockanalysis.com fundamentals failed. ({exc})")
             estimate = None
         if estimate:
-            fundamentals["eps_forward"] = estimate["eps"]
-            # Named so the panel can say which year's estimate the two tiles use.
-            fundamentals["eps_forward_period"] = estimate.get("period")
+            estimate_currency = str(estimate.get("currency") or "").upper()
+            quote_currency = (
+                "INR"
+                if symbol.upper().endswith((".NS", ".BO"))
+                else str(currency or "").upper()
+            )
+            if estimate_currency and quote_currency and estimate_currency != quote_currency:
+                # Dividing a dollar estimate by a rupee price is not a multiple at all:
+                # INFY would read a 1,461 forward PE. The tiles stay blank and say why.
+                fundamentals["eps_forward_note"] = (
+                    f"{estimate_currency} estimate, quote in {quote_currency}"
+                )
+                warnings.append(
+                    f"stockanalysis.com publishes {symbol}'s analyst estimates in "
+                    f"{estimate_currency} while the quote is in {quote_currency}; forward "
+                    f"EPS and forward PE are left blank rather than mixing currencies."
+                )
+            else:
+                fundamentals["eps_forward"] = estimate["eps"]
+                # Named so the panel can say which year's estimate the two tiles use.
+                fundamentals["eps_forward_period"] = estimate.get("period")
 
     # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
     # outright, so it is consulted only when nothing else answered for this symbol.

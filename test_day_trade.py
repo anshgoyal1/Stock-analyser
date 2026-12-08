@@ -419,6 +419,69 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertIsNone(estimate)
         self.assertTrue(any("no forecast" in w for w in warnings))
 
+    def test_the_estimate_currency_comes_from_the_pages_currency_block(self):
+        # The embedded payload separates the listing's currencies from the one the
+        # forecast table uses; INFY's NSE page says financial:"USD" over an INR quote.
+        page = (
+            'curr:{main:"INR",price:"INR",dividend:"INR",financial:"USD"}'
+            '<div class="text-base">EPS This Year</div> <div class="mt-1 flex">'
+            '<div class="flex items-baseline text-2xl font-semibold text-gray-800">0.86 '
+            "<!--[0--><div class=\"ml-2\">from 0.83</div>"
+        )
+        response = mock.Mock(status_code=200, text=page)
+        with mock.patch.object(sa.requests, "get", return_value=response):
+            estimate = sa.stockanalysis_forward_estimate("INFY.NS", "auto", [])
+
+        self.assertEqual(estimate["currency"], "USD")
+        self.assertAlmostEqual(estimate["eps"], 0.86, places=2)
+
+    def test_a_dollar_estimate_is_blanked_instead_of_divided_by_a_rupee_price(self):
+        # 0.86 is INFY's FY2027E EPS in USD. Dividing it by a ~1,254 rupee close is what
+        # produced a 1,461 forward PE, so both tiles stay blank and carry the reason.
+        tickertape = {
+            "company_name": "Infosys",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 16.1, "eps_trailing": 71.89},
+        }
+        warnings: list[str] = []
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(
+                    sa,
+                    "stockanalysis_forward_estimate",
+                    return_value={"eps": 0.86, "period": "FY2027E", "currency": "USD"},
+                ):
+            _, _, fund = sa.extract_fundamentals(
+                "INFY.NS", None, ssl_verify="auto", warnings=warnings, use_cache=False,
+                price=1254.6,
+            )
+
+        self.assertIsNone(fund["eps_forward"])
+        self.assertIsNone(fund["forward_pe"])
+        self.assertEqual(fund["eps_forward_note"], "USD estimate, quote in INR")
+        self.assertTrue(any("in USD while the quote is in INR" in w for w in warnings))
+
+    def test_an_estimate_in_the_quote_currency_is_still_used(self):
+        tickertape = {
+            "company_name": "TCS",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 18.7},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(
+                    sa,
+                    "stockanalysis_forward_estimate",
+                    return_value={"eps": 153.92, "period": "FY2027E", "currency": "INR"},
+                ):
+            _, _, fund = sa.extract_fundamentals(
+                "TCS.NS", None, use_cache=False, price=2691.8
+            )
+
+        self.assertAlmostEqual(fund["eps_forward"], 153.92, places=2)
+        self.assertAlmostEqual(fund["forward_pe"], 2691.8 / 153.92, places=4)
+        self.assertIsNone(fund["eps_forward_note"])
+
     def test_a_missing_estimate_falls_to_stockanalysis_and_the_price_sets_pe(self):
         tickertape = {
             "company_name": "Reliance",
