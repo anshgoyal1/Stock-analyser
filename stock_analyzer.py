@@ -221,9 +221,10 @@ FUNDAMENTAL_KEYS = (
     "eps_forward_note",
 )
 
-# Bumped whenever a cached payload's meaning changes. v8 also tries Yahoo's trailing EPS
-# as a best-effort override when TradingView is refused on cloud hosts.
-FUNDAMENTALS_CACHE_PREFIX = "v8:"
+# Bumped whenever a cached payload's meaning changes. v7 rebuilds the trailing PE from
+# the analysed close over the TTM EPS shown instead of a source's snapshot multiple,
+# preferring TradingView's TTM earnings when it answers.
+FUNDAMENTALS_CACHE_PREFIX = "v7:"
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -1240,19 +1241,6 @@ def extract_fundamentals(
         for key, value in estimate_fields.items():
             if fundamentals.get(key) is None:
                 fundamentals[key] = value
-    else:
-        # TradingView is refused outright on some cloud hosts (Render returns 403), so its
-        # TTM EPS never arrives there and Tickertape's lower window stands. Yahoo's
-        # unofficial quote summary carries the same trailing figure when it answers, so
-        # try it as a best-effort override before the panel is built. Failures are
-        # silent, since a refused host should not warn on every symbol.
-        try:
-            yf_ticker = ticker if ticker is not None else make_yfinance_ticker(symbol, ssl_verify, [])
-            yahoo_eps = safe_float((yf_ticker.info or {}).get("trailingEps"))
-            if yahoo_eps is not None:
-                fundamentals["eps_trailing"] = yahoo_eps
-        except Exception:
-            pass
 
     # TradingView refuses some cloud hosts outright, so one more keyless source is
     # asked for the estimate before the panel gives up on those two fields.
