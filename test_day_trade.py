@@ -360,6 +360,34 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertIsNotNone(source)
         self.assertIn("forward_pe", source["fundamentals"])
 
+    def test_stockanalysis_next_year_eps_is_parsed(self):
+        page = (
+            '<div class="text-base">EPS Next Year</div> <div class="mt-1 flex">'
+            '<div class="flex items-baseline text-2xl font-semibold text-gray-800">73.30 '
+            "<!--[0--><div class=\"ml-2\">from 68.73</div>"
+        )
+        response = mock.Mock(status_code=200, text=page)
+        with mock.patch.object(sa.requests, "get", return_value=response):
+            eps = sa.stockanalysis_forward_eps("RELIANCE.NS", "auto", [])
+
+        self.assertAlmostEqual(eps, 73.30, places=2)
+
+    def test_a_missing_estimate_falls_to_stockanalysis_and_the_price_sets_pe(self):
+        tickertape = {
+            "company_name": "Reliance",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 21.9},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(sa, "stockanalysis_forward_eps", return_value=73.30):
+            _, _, fund = sa.extract_fundamentals(
+                "RELIANCE.NS", None, use_cache=False, price=1333.0
+            )
+
+        self.assertAlmostEqual(fund["eps_forward"], 73.30, places=2)
+        self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 73.30, places=4)
+
     def test_tickertape_gaps_are_filled_without_calling_yahoo(self):
         tickertape = {
             "company_name": "Bajaj Housing Finance",

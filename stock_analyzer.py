@@ -543,6 +543,50 @@ def tradingview_fundamentals(
     }
 
 
+STOCKANALYSIS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml",
+}
+
+
+def stockanalysis_forward_eps(
+    symbol: str,
+    ssl_verify: str,
+    warnings: list[str],
+) -> float | None:
+    """Consensus next-year EPS from stockanalysis.com, used when TradingView is blocked."""
+    base = symbol.split(".")[0].upper()
+    if not base or base.startswith("^"):
+        return None
+    exchange = "BSE" if symbol.upper().endswith(".BO") else "NSE"
+    url = f"https://stockanalysis.com/quote/{exchange}/{base}/forecast/"
+    verify = ssl_verify != "off"
+    try:
+        response = requests.get(url, headers=STOCKANALYSIS_HEADERS, timeout=25, verify=verify)
+    except requests.exceptions.SSLError:
+        if ssl_verify != "auto":
+            raise
+        warnings.append(
+            "SSL certificate verification failed for stockanalysis.com; retried with it disabled."
+        )
+        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
+        response = requests.get(url, headers=STOCKANALYSIS_HEADERS, timeout=25, verify=False)
+    if response.status_code != 200:
+        raise RuntimeError(f"stockanalysis.com forecast page failed: HTTP {response.status_code}")
+    match = re.search(
+        r"EPS Next Year</div>.{0,300}?text-2xl[^>]*>\s*(-?[\d,]+(?:\.\d+)?)",
+        response.text,
+        re.S,
+    )
+    if not match:
+        warnings.append(f"stockanalysis.com carries no forward EPS for {symbol}.")
+        return None
+    return safe_float(match.group(1).replace(",", ""))
+
+
 def make_yfinance_ticker(symbol: str, ssl_verify: str, warnings: list[str]) -> yf.Ticker:
     if ssl_verify in {"auto", "off"}:
         session = curl_requests.Session(impersonate="chrome")
@@ -1029,6 +1073,7 @@ def extract_fundamentals(
     ssl_verify: str = "auto",
     warnings: list[str] | None = None,
     use_cache: bool = True,
+    price: float | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     warnings = warnings if warnings is not None else []
     cache_key = symbol.upper()
@@ -1073,6 +1118,20 @@ def extract_fundamentals(
         for key, value in (estimates.get("fundamentals") or {}).items():
             if fundamentals.get(key) is None:
                 fundamentals[key] = value
+
+    # TradingView refuses some cloud hosts outright, so one more keyless source is
+    # asked for the estimate before the panel gives up on those two fields.
+    if fundamentals.get("eps_forward") is None:
+        try:
+            forward_eps = stockanalysis_forward_eps(symbol, ssl_verify, warnings)
+        except Exception as exc:
+            warnings.append(f"stockanalysis.com fundamentals failed. ({exc})")
+            forward_eps = None
+        if forward_eps is not None:
+            fundamentals["eps_forward"] = forward_eps
+
+    if fundamentals.get("forward_pe") is None and fundamentals.get("eps_forward") and price:
+        fundamentals["forward_pe"] = price / fundamentals["eps_forward"]
 
     # Yahoo can only add forward estimates here, and some cloud hosts are refused by it
     # outright, so it is consulted only when nothing else answered for this symbol.
@@ -1596,12 +1655,11 @@ def analyze(
     symbol, ticker, hist = fetch_best_ticker(
         candidates, period, interval, ssl_verify, data_warnings, use_cache=use_cache
     )
-    company_name, currency, fundamentals = extract_fundamentals(
-        symbol, ticker, ssl_verify, data_warnings, use_cache=use_cache
-    )
     technicals = calculate_technicals(hist)
-
     current_price = technicals["latest_close"]
+    company_name, currency, fundamentals = extract_fundamentals(
+        symbol, ticker, ssl_verify, data_warnings, use_cache=use_cache, price=current_price
+    )
     if current_price is None:
         raise ValueError("Missing current price from historical dataset.")
 
@@ -1738,11 +1796,11 @@ def evaluate_watchlist_symbol(
 ) -> dict[str, Any]:
     warnings: list[str] = []
     hist = fetch_yahoo_history(symbol, "2y", "1d", ssl_verify, warnings, use_cache=use_cache)
-    company_name, currency, fundamentals = extract_fundamentals(
-        symbol, None, ssl_verify, warnings, use_cache=use_cache
-    )
     technicals = calculate_technicals(hist)
     current_price = technicals["latest_close"]
+    company_name, currency, fundamentals = extract_fundamentals(
+        symbol, None, ssl_verify, warnings, use_cache=use_cache, price=current_price
+    )
     if current_price is None:
         raise ValueError(f"Missing current price for {symbol}")
 
