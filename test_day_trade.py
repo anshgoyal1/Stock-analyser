@@ -503,6 +503,56 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertAlmostEqual(fund["forward_pe"], 1333.0 / 68.73, places=4)
         self.assertEqual(fund["eps_forward_period"], "FY2027E")
 
+    def _tickertape_payload(self, ratios):
+        payload = {"data": {"slug": "indusind-bank-INBK", "info": {"name": "IndusInd Bank"},
+                            "ratios": ratios}}
+        response = mock.Mock(status_code=200)
+        response.json.return_value = payload
+        return response
+
+    def test_the_ttm_eps_comes_from_tickertapes_ttm_multiple(self):
+        # ratios.eps is the last fiscal year's EPS (11.41, the post-derivatives-loss year)
+        # while ttmPe is a TTM multiple, so the TTM EPS is the payload's own price over it.
+        ratios = {
+            "lastPrice": 932.0,
+            "ttmPe": 24.198330875743135,
+            "pe": 81.65188472170372,
+            "eps": 11.415254891536161,
+            "bps": 843.78,
+        }
+        with mock.patch.object(sa, "tickertape_sid", return_value="INBK"), \
+                mock.patch.object(sa, "tickertape_get", return_value=self._tickertape_payload(ratios)), \
+                mock.patch.object(sa, "tickertape_statement_ratios", return_value={}):
+            source = sa.tickertape_fundamentals("INDUSINDBK.NS", "auto", [])
+
+        self.assertAlmostEqual(source["fundamentals"]["eps_trailing"], 932.0 / 24.198330875743135, places=4)
+        self.assertAlmostEqual(source["fundamentals"]["trailing_pe"], 24.198330875743135, places=6)
+
+    def test_a_payload_without_a_ttm_multiple_keeps_the_fiscal_year_eps(self):
+        ratios = {"pe": 81.65188472170372, "eps": 11.415254891536161}
+        with mock.patch.object(sa, "tickertape_sid", return_value="INBK"), \
+                mock.patch.object(sa, "tickertape_get", return_value=self._tickertape_payload(ratios)), \
+                mock.patch.object(sa, "tickertape_statement_ratios", return_value={}):
+            source = sa.tickertape_fundamentals("INDUSINDBK.NS", "auto", [])
+
+        self.assertAlmostEqual(source["fundamentals"]["eps_trailing"], 11.415254891536161, places=6)
+        self.assertAlmostEqual(source["fundamentals"]["trailing_pe"], 81.65188472170372, places=6)
+
+    def test_a_ttm_eps_from_the_source_is_not_rewritten_by_the_panel_close(self):
+        tickertape = {
+            "company_name": "IndusInd Bank",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 24.198330875743135, "eps_trailing": 38.515},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(sa, "stockanalysis_forward_estimate", return_value=None):
+            _, _, fund = sa.extract_fundamentals(
+                "INDUSINDBK.NS", None, use_cache=False, price=942.45
+            )
+
+        self.assertAlmostEqual(fund["eps_trailing"], 38.515, places=6)
+
     def test_forward_pe_always_divides_the_panel_close_by_the_panel_eps(self):
         # Every source reports its own multiple against its own close; the panel must show
         # one that equals the price it displays over the EPS tile beside it.

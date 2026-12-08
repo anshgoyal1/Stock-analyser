@@ -221,9 +221,9 @@ FUNDAMENTAL_KEYS = (
     "eps_forward_note",
 )
 
-# Bumped whenever a cached payload's meaning changes. v5 blanks a forecast whose currency
-# does not match the quote, so payloads holding a dollar EPS for a rupee price are not reused.
-FUNDAMENTALS_CACHE_PREFIX = "v5:"
+# Bumped whenever a cached payload's meaning changes. v6 stores the trailing EPS on the TTM
+# basis its multiple uses, so payloads holding a last-fiscal-year EPS are not reused.
+FUNDAMENTALS_CACHE_PREFIX = "v6:"
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -418,14 +418,21 @@ def tickertape_fundamentals(
 
     market_cap = safe_float(ratios.get("marketCap"))
     roe = safe_float(ratios.get("roe"))
+    ttm_pe = safe_float(ratios.get("ttmPe"))
+    ttm_eps = divide_or_none(safe_float(ratios.get("lastPrice")), ttm_pe)
     tickertape_only: dict[str, Any] = {
         "market_cap": market_cap * 1e7 if market_cap is not None else None,  # crore -> rupees
-        "trailing_pe": safe_float(ratios.get("ttmPe")) or safe_float(ratios.get("pe")),
+        "trailing_pe": ttm_pe or safe_float(ratios.get("pe")),
         "price_to_book": safe_float(ratios.get("pbr")),
         "dividend_yield": safe_float(ratios.get("divYield")),  # already a percentage
         "return_on_equity": roe / 100 if roe is not None else None,
         "book_value": safe_float(ratios.get("bps")),
-        "eps_trailing": safe_float(ratios.get("eps")),
+        # ``ratios.eps`` is the last full fiscal year's earnings per share, while ``ttmPe``
+        # is a TTM multiple, so the two trailing tiles were built on different earnings
+        # (INDUSINDBK read 11.41 beside a 24.2 multiple, which its own EPS would put at 82).
+        # Recovering the TTM EPS from the payload's own price and multiple keeps the EPS
+        # (TTM) tile on the same earnings the PE is struck against.
+        "eps_trailing": ttm_eps if ttm_eps is not None else safe_float(ratios.get("eps")),
     }
     tickertape_only.update(
         tickertape_statement_ratios(str(data.get("slug") or ""), ssl_verify, warnings)
