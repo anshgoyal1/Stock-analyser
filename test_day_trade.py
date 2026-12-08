@@ -386,6 +386,39 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertAlmostEqual(estimate["eps"], 68.73, places=2)
         self.assertEqual(estimate["period"], "FY2027E")
 
+    def test_a_bse_page_that_404s_falls_back_to_the_nse_page(self):
+        page = (
+            '<th title="FY 2027 analyst estimate">FY 2027E</th>'
+            '<div class="text-base">EPS This Year</div> <div class="mt-1 flex">'
+            '<div class="flex items-baseline text-2xl font-semibold text-gray-800">4.12 '
+            "<!--[0--><div class=\"ml-2\">from 3.67</div>"
+        )
+        asked = []
+
+        def get(url, **kwargs):
+            asked.append(url)
+            if "/BSE/" in url:
+                return mock.Mock(status_code=404, text="")
+            return mock.Mock(status_code=200, text=page)
+
+        with mock.patch.object(sa.requests, "get", side_effect=get):
+            estimate = sa.stockanalysis_forward_estimate("RESPONIND.BO", "auto", [])
+
+        self.assertEqual([u.split("/quote/")[1].split("/")[0] for u in asked], ["BSE", "NSE"])
+        self.assertAlmostEqual(estimate["eps"], 4.12, places=2)
+        self.assertEqual(estimate["period"], "FY2027E")
+
+    def test_a_company_without_a_forecast_page_is_reported_not_raised(self):
+        # RESPONIND has no /forecast/ page on either exchange, so there is nothing to read.
+        with mock.patch.object(
+            sa.requests, "get", return_value=mock.Mock(status_code=404, text="")
+        ):
+            warnings: list[str] = []
+            estimate = sa.stockanalysis_forward_estimate("RESPONIND.BO", "auto", warnings)
+
+        self.assertIsNone(estimate)
+        self.assertTrue(any("no forecast" in w for w in warnings))
+
     def test_a_missing_estimate_falls_to_stockanalysis_and_the_price_sets_pe(self):
         tickertape = {
             "company_name": "Reliance",

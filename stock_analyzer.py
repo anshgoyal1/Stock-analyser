@@ -593,6 +593,21 @@ def stockanalysis_estimate_period(html: str) -> str | None:
     return f"FY{match.group(1)}E" if match else None
 
 
+def stockanalysis_get(url: str, ssl_verify: str, warnings: list[str]) -> requests.Response:
+    """GET a stockanalysis.com page, retrying without certificate checks in auto mode."""
+    verify = ssl_verify != "off"
+    try:
+        return requests.get(url, headers=STOCKANALYSIS_HEADERS, timeout=25, verify=verify)
+    except requests.exceptions.SSLError:
+        if ssl_verify != "auto":
+            raise
+        warnings.append(
+            "SSL certificate verification failed for stockanalysis.com; retried with it disabled."
+        )
+        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
+        return requests.get(url, headers=STOCKANALYSIS_HEADERS, timeout=25, verify=False)
+
+
 def stockanalysis_forward_estimate(
     symbol: str,
     ssl_verify: str,
@@ -609,21 +624,28 @@ def stockanalysis_forward_estimate(
     base = symbol.split(".")[0].upper()
     if not base or base.startswith("^"):
         return None
-    exchange = "BSE" if symbol.upper().endswith(".BO") else "NSE"
-    url = f"https://stockanalysis.com/quote/{exchange}/{base}/forecast/"
-    verify = ssl_verify != "off"
-    try:
-        response = requests.get(url, headers=STOCKANALYSIS_HEADERS, timeout=25, verify=verify)
-    except requests.exceptions.SSLError:
-        if ssl_verify != "auto":
-            raise
-        warnings.append(
-            "SSL certificate verification failed for stockanalysis.com; retried with it disabled."
+    primary = "BSE" if symbol.upper().endswith(".BO") else "NSE"
+    # A company is usually forecast only under its main listing, so the other exchange is
+    # asked when the requested one has no page (RESPONIND.BO has no BSE page at all).
+    exchanges = [primary, "NSE" if primary == "BSE" else "BSE"]
+    response = None
+    for exchange in exchanges:
+        candidate = stockanalysis_get(
+            f"https://stockanalysis.com/quote/{exchange}/{base}/forecast/", ssl_verify, warnings
         )
-        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
-        response = requests.get(url, headers=STOCKANALYSIS_HEADERS, timeout=25, verify=False)
-    if response.status_code != 200:
-        raise RuntimeError(f"stockanalysis.com forecast page failed: HTTP {response.status_code}")
+        if candidate.status_code == 404:
+            continue
+        if candidate.status_code != 200:
+            raise RuntimeError(
+                f"stockanalysis.com forecast page failed: HTTP {candidate.status_code}"
+            )
+        response = candidate
+        break
+    if response is None:
+        # No page on either exchange: stockanalysis publishes no analyst estimates for
+        # this company, so there is no forecast to read and the tiles stay blank.
+        warnings.append(f"stockanalysis.com publishes no forecast for {symbol}.")
+        return None
     match = re.search(
         r"EPS This Year.{0,300}?text-2xl[^>]*>\s*(-?[\d,]+(?:\.\d+)?)",
         response.text,
