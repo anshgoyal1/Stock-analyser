@@ -519,6 +519,13 @@ def tradingview_ticker(symbol: str) -> str | None:
 # instead of one per symbol.
 _TRADINGVIEW_REFUSED = False
 
+# Rows from a watchlist-wide scanner request, keyed by ticker and holding the columns they
+# were asked for. A short life lets the scan that fetched them reuse them without letting
+# a single-symbol analysis read a stale row.
+_TRADINGVIEW_PREFETCH: dict[str, tuple[float, tuple[str, ...], dict[str, Any]]] = {}
+_TRADINGVIEW_PREFETCH_LOCK = threading.Lock()
+TRADINGVIEW_PREFETCH_TTL = 120
+
 
 def tradingview_scan(
     tickers: list[str],
@@ -528,9 +535,21 @@ def tradingview_scan(
 ) -> dict[str, dict[str, Any]]:
     """One scanner call, returning the rows keyed by the ticker asked for."""
     global _TRADINGVIEW_REFUSED
-    if _TRADINGVIEW_REFUSED:
-        return {}
-    body = {"symbols": {"tickers": list(tickers), "query": {"types": []}}, "columns": list(columns)}
+    wanted = [str(ticker).upper() for ticker in tickers]
+    rows: dict[str, dict[str, Any]] = {}
+    column_key = tuple(columns)
+    now = time.time()
+    missing: list[str] = []
+    with _TRADINGVIEW_PREFETCH_LOCK:
+        for ticker in wanted:
+            entry = _TRADINGVIEW_PREFETCH.get(ticker)
+            if entry and entry[1] == column_key and now - entry[0] <= TRADINGVIEW_PREFETCH_TTL:
+                rows[ticker] = entry[2]
+            else:
+                missing.append(ticker)
+    if not missing or _TRADINGVIEW_REFUSED:
+        return rows
+    body = {"symbols": {"tickers": missing, "query": {"types": []}}, "columns": list(columns)}
     verify = ssl_verify != "off"
     try:
         response = requests.post(
@@ -557,13 +576,32 @@ def tradingview_scan(
     if response.status_code in {403, 429}:
         # Blocked from this host; the panel simply goes without these fields.
         _TRADINGVIEW_REFUSED = True
-        return {}
+        return rows
     if response.status_code != 200:
         raise RuntimeError(f"TradingView scan failed: HTTP {response.status_code}")
-    rows: dict[str, dict[str, Any]] = {}
     for row in (response.json() or {}).get("data") or []:
         values = row.get("d") or []
         rows[str(row.get("s") or "").upper()] = dict(zip(columns, values))
+    return rows
+
+
+def tradingview_prefetch(
+    symbols: list[str],
+    ssl_verify: str,
+    warnings: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Fetch scanner rows for many symbols in one request, for the next scans to reuse."""
+    tickers = [ticker for ticker in (tradingview_ticker(symbol) for symbol in symbols) if ticker]
+    if not tickers:
+        return {}
+    rows = tradingview_scan(tickers, TRADINGVIEW_COLUMNS, ssl_verify, warnings or [])
+    fetched_at = time.time()
+    column_key = tuple(TRADINGVIEW_COLUMNS)
+    with _TRADINGVIEW_PREFETCH_LOCK:
+        for ticker in tickers:
+            row = rows.get(ticker.upper())
+            if row:
+                _TRADINGVIEW_PREFETCH[ticker.upper()] = (fetched_at, column_key, row)
     return rows
 
 
@@ -2199,6 +2237,13 @@ def build_watchlist(
             return payload
 
     symbols = universe or DEFAULT_WATCHLIST_UNIVERSE
+    # One scanner request for the whole desk, so the per-symbol fundamentals calls do not
+    # each ask TradingView separately. A refused scanner just leaves the per-symbol path
+    # to fall back as it did before.
+    try:
+        tradingview_prefetch(symbols, ssl_verify)
+    except Exception:
+        pass
     candidates: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
 

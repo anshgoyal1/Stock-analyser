@@ -653,6 +653,39 @@ class TradingViewFundamentalsTest(unittest.TestCase):
             self.assertIsNone(sa.bharatstock_ttm_eps("COFORGE.NS", "auto", []))
             self.assertTrue(sa._BHARATSTOCK_DISABLED)
 
+    def test_a_watchlist_prefetch_asks_the_scanner_once_for_every_symbol(self):
+        columns = len(sa.TRADINGVIEW_COLUMNS)
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {
+            "data": [
+                {"s": "NSE:TCS", "d": [1.0] * columns},
+                {"s": "NSE:INFY", "d": [2.0] * columns},
+                {"s": "NSE:M&M", "d": [3.0] * columns},
+            ]
+        }
+        with mock.patch.object(sa, "_TRADINGVIEW_PREFETCH", {}), \
+                mock.patch.object(sa, "_TRADINGVIEW_REFUSED", False), \
+                mock.patch.object(sa, "requests") as requests_mock:
+            requests_mock.post.return_value = response
+            rows = sa.tradingview_prefetch(["TCS.NS", "INFY.NS", "M&M.NS"], "auto")
+
+        requests_mock.post.assert_called_once()
+        asked = requests_mock.post.call_args.kwargs["json"]["symbols"]["tickers"]
+        self.assertEqual(asked, ["NSE:TCS", "NSE:INFY", "NSE:M&M"])
+        self.assertEqual(set(rows), {"NSE:TCS", "NSE:INFY", "NSE:M&M"})
+
+    def test_a_prefetched_row_is_reused_instead_of_asking_again(self):
+        row = {column: 1.0 for column in sa.TRADINGVIEW_COLUMNS}
+        with mock.patch.object(
+            sa,
+            "_TRADINGVIEW_PREFETCH",
+            {"NSE:TCS": (sa.time.time(), tuple(sa.TRADINGVIEW_COLUMNS), row)},
+        ), mock.patch.object(sa, "requests") as requests_mock:
+            source = sa.tradingview_fundamentals("TCS.NS", "auto", [])
+
+        requests_mock.post.assert_not_called()
+        self.assertAlmostEqual(source["fundamentals"]["eps_trailing"], 1.0)
+
     def test_forward_pe_always_divides_the_panel_close_by_the_panel_eps(self):
         # Every source reports its own multiple against its own close; the panel must show
         # one that equals the price it displays over the EPS tile beside it.
