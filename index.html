@@ -122,6 +122,7 @@
       <section id="status-bar" class="status">
         <span id="status-badge" class="source-badge hidden"></span>
         <span id="status-text">Enter an Indian stock name or symbol to begin.</span>
+        <button id="status-connect-btn" class="secondary-button status-action hidden" type="button">Connect Backend</button>
       </section>
 
       <!-- Compact Active Stock Ribbon (visible on non-Terminal stock analysis tabs) -->
@@ -542,6 +543,45 @@
           <article class="panel">
             <div class="panel-head">
               <div>
+                <h3>Backend Server Connection</h3>
+                <p id="backend-status-text">Static hosts like GitHub Pages need a running Python backend URL (Render, Fly.io, Oracle, or local web_app.py).</p>
+              </div>
+              <div class="watchlist-actions">
+                <span id="backend-mode-badge" class="source-badge cached">Same-Origin</span>
+                <button id="backend-test-btn" class="secondary-button" type="button">Test Connection</button>
+              </div>
+            </div>
+            <form id="backend-config-form" class="dhan-form">
+              <label class="ticket-field">
+                <span>Backend API Base URL</span>
+                <input
+                  id="backend-url-input"
+                  class="mono"
+                  type="url"
+                  placeholder="https://your-app.onrender.com or http://127.0.0.1:8001"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="ticket-field">
+                <span>Write Token (Optional, for public deployments)</span>
+                <input
+                  id="backend-token-input"
+                  class="mono"
+                  type="password"
+                  placeholder="WRITE_TOKEN (sent as X-Write-Token)"
+                  autocomplete="off"
+                />
+              </label>
+              <div class="dhan-form-actions">
+                <button type="submit" class="btn-primary">Save &amp; Connect</button>
+                <button id="backend-reset-btn" type="button" class="danger-button">Reset</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
                 <h3>SQLite Local Cache</h3>
                 <p id="db-path-label">Local cache telemetry &amp; namespace storage</p>
               </div>
@@ -615,6 +655,6 @@
       </section>
     </main>
 
-    <script src="app.js?v=20261208-fx-guard" defer></script>
+    <script src="app.js?v=20261214-pages" defer></script>
   </body>
 </html>

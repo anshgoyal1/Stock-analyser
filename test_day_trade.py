@@ -875,5 +875,113 @@ class DailySetupsTest(unittest.TestCase):
         self.assertEqual(dts.daily_setups([100.0] * 10), [])
 
 
+class CorsAndOriginTest(unittest.TestCase):
+    def _dispatch(self, method, path, headers=None, body=b""):
+        import email.parser
+        import io
+        import web_app
+
+        raw_headers = "\r\n".join(f"{k}: {v}" for k, v in (headers or {}).items()) + "\r\n\r\n"
+        handler = web_app.AnalyzerHandler.__new__(web_app.AnalyzerHandler)
+        handler.request_version = "HTTP/1.1"
+        handler.command = method
+        handler.path = path
+        handler.requestline = f"{method} {path} HTTP/1.1"
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = email.parser.Parser().parsestr(raw_headers)
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.close_connection = True
+        handler._headers_buffer = []
+        getattr(handler, f"do_{method}")()
+        raw_resp = handler.wfile.getvalue()
+        head_bytes, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+        lines = head_bytes.decode("latin1").split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        resp_headers = email.parser.Parser().parsestr("\r\n".join(lines[1:]))
+        return status, resp_headers, resp_body
+
+    def test_github_pages_cors_preflight_and_get(self):
+        status, headers, body = self._dispatch(
+            "GET", "/healthz", headers={"Origin": "https://anshgoyal1.github.io"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), "https://anshgoyal1.github.io")
+        self.assertEqual(headers.get("Vary"), "Origin")
+        self.assertEqual(body, b'{"status": "ok"}')
+
+        opt_status, opt_headers, _ = self._dispatch(
+            "OPTIONS",
+            "/api/dhan/config",
+            headers={
+                "Origin": "https://anshgoyal1.github.io",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        self.assertEqual(opt_status, 204)
+        self.assertEqual(opt_headers.get("Access-Control-Allow-Origin"), "https://anshgoyal1.github.io")
+        self.assertEqual(opt_headers.get("Access-Control-Allow-Private-Network"), "true")
+
+    def test_untrusted_origin_receives_no_cors_and_cannot_write(self):
+        status, headers, _ = self._dispatch(
+            "GET", "/healthz", headers={"Origin": "https://evil.example"}
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
+
+        post_status, _, _ = self._dispatch(
+            "POST",
+            "/api/cache/clear",
+            headers={
+                "Host": "127.0.0.1:8001",
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+            },
+            body=b"{}",
+        )
+        self.assertEqual(post_status, 403)
+
+    def test_public_host_write_still_requires_write_token_from_github_pages(self):
+        import web_app
+
+        orig_hosts = web_app.ALLOWED_PUBLIC_HOSTS
+        orig_token = web_app.WRITE_TOKEN
+        try:
+            web_app.ALLOWED_PUBLIC_HOSTS = frozenset({"trade.example.com"})
+            web_app.WRITE_TOKEN = "secret-xyz"
+            unauth_status, _, _ = self._dispatch(
+                "POST",
+                "/api/cache/clear?namespace=nonexistent",
+                headers={
+                    "Host": "trade.example.com",
+                    "Origin": "https://anshgoyal1.github.io",
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                },
+                body=b"{}",
+            )
+            self.assertEqual(unauth_status, 401)
+
+            auth_status, auth_headers, _ = self._dispatch(
+                "POST",
+                "/api/cache/clear?namespace=nonexistent",
+                headers={
+                    "Host": "trade.example.com",
+                    "Origin": "https://anshgoyal1.github.io",
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                    "X-Write-Token": "secret-xyz",
+                },
+                body=b"{}",
+            )
+            self.assertEqual(auth_status, 200)
+            self.assertEqual(auth_headers.get("Access-Control-Allow-Origin"), "https://anshgoyal1.github.io")
+        finally:
+            web_app.ALLOWED_PUBLIC_HOSTS = orig_hosts
+            web_app.WRITE_TOKEN = orig_token
+
+
 if __name__ == "__main__":
     unittest.main()

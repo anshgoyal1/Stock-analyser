@@ -13,7 +13,98 @@ const varietyBtns = [...document.querySelectorAll("#variety-tabs .variety-btn")]
 const navTabs = [...document.querySelectorAll(".nav-tab[data-tab]")];
 const tabViews = [...document.querySelectorAll(".tab-view[data-view]")];
 const jumpTabBtns = [...document.querySelectorAll("[data-jump-tab]")];
-const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8001" : "";
+
+const API_BASE_STORAGE_KEY = "stock_analyzer_api_base";
+const WRITE_TOKEN_STORAGE_KEY = "stock_analyzer_write_token";
+// Set your deployed Render / Fly.io / Oracle backend origin here if you want GitHub Pages
+// to connect automatically without entering a Backend URL in Cache & History.
+const DEFAULT_PUBLIC_API_BASE = "";
+
+function normalizeApiBase(raw) {
+  const text = String(raw || "").trim().replace(/\/+$/, "");
+  if (!text) return "";
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+(function initApiParamsFromUrl() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const paramApi = params.get("api");
+    if (paramApi !== null) {
+      const normalized = normalizeApiBase(paramApi);
+      if (normalized) localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
+      else localStorage.removeItem(API_BASE_STORAGE_KEY);
+    }
+    const paramToken = params.get("write_token");
+    if (paramToken && window.location.hostname.endsWith(".github.io")) {
+      localStorage.setItem(WRITE_TOKEN_STORAGE_KEY, paramToken.trim());
+    }
+  } catch {
+    // Ignore storage/URL errors
+  }
+})();
+
+function getApiBase() {
+  const saved = normalizeApiBase(localStorage.getItem(API_BASE_STORAGE_KEY));
+  if (saved) return saved;
+  if (window.location.protocol === "file:") return "http://127.0.0.1:8001";
+  return normalizeApiBase(DEFAULT_PUBLIC_API_BASE);
+}
+
+function getWriteToken() {
+  return (localStorage.getItem(WRITE_TOKEN_STORAGE_KEY) || "").trim();
+}
+
+function apiUrl(path) {
+  return `${getApiBase()}${path}`;
+}
+
+function isStaticHostingWithoutBackend() {
+  return (
+    !getApiBase() &&
+    (window.location.hostname.endsWith(".github.io") || window.location.protocol === "file:")
+  );
+}
+
+async function apiFetch(path, options = {}) {
+  const method = String(options.method || "GET").toUpperCase();
+  const headers = { ...(options.headers || {}) };
+  const token = getWriteToken();
+  if (token && (method !== "GET" || path.startsWith("/api/backup"))) {
+    headers["X-Write-Token"] = token;
+  }
+  return fetch(apiUrl(path), { ...options, method, headers });
+}
+
+async function parseJsonResponse(response, fallbackError = "Request failed") {
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    if (isStaticHostingWithoutBackend()) {
+      const err = new Error(
+        "GitHub Pages only serves the static UI. Connect your Python backend URL (Render, Fly.io, Oracle, or http://127.0.0.1:8001) via 'Connect Backend'.",
+      );
+      err.needsBackendConnect = true;
+      throw err;
+    }
+    throw new Error(`${fallbackError} (expected JSON, got HTTP ${response.status}).`);
+  }
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error(`${fallbackError} (invalid JSON response).`);
+  }
+  if (!response.ok) {
+    throw new Error(data?.error || `${fallbackError} (HTTP ${response.status}).`);
+  }
+  return data;
+}
 
 const els = {
   stock: document.querySelector("#stock-input"),
@@ -21,6 +112,7 @@ const els = {
   period: document.querySelector("#period-input"),
   analyzeBtn: document.querySelector("#analyze-btn"),
   forceRefreshBtn: document.querySelector("#force-refresh-btn"),
+  statusConnectBtn: document.querySelector("#status-connect-btn"),
   themeToggle: document.querySelector("#theme-toggle"),
   themeIcon: document.querySelector("#theme-icon"),
   themeLabel: document.querySelector("#theme-label"),
@@ -100,6 +192,13 @@ const els = {
   dhanModeBadge: document.querySelector("#dhan-mode-badge"),
   dhanSyncBtn: document.querySelector("#dhan-sync-btn"),
   dhanConfigForm: document.querySelector("#dhan-config-form"),
+  backendStatusText: document.querySelector("#backend-status-text"),
+  backendModeBadge: document.querySelector("#backend-mode-badge"),
+  backendTestBtn: document.querySelector("#backend-test-btn"),
+  backendConfigForm: document.querySelector("#backend-config-form"),
+  backendUrlInput: document.querySelector("#backend-url-input"),
+  backendTokenInput: document.querySelector("#backend-token-input"),
+  backendResetBtn: document.querySelector("#backend-reset-btn"),
   backupExportBtn: document.querySelector("#backup-export-btn"),
   backupImportInput: document.querySelector("#backup-import-input"),
   backupImportBtn: document.querySelector("#backup-import-btn"),
@@ -234,9 +333,12 @@ function setSourceBadge(badgeEl, cacheMeta) {
   }
 }
 
-function setStatus(text, kind = "", cacheMeta = null) {
+function setStatus(text, kind = "", cacheMeta = null, showConnect = false) {
   statusText.textContent = text;
   statusBar.dataset.kind = kind;
+  if (els.statusConnectBtn) {
+    els.statusConnectBtn.classList.toggle("hidden", !showConnect);
+  }
   if (kind === "error") {
     statusBadge.classList.add("hidden");
   } else {
@@ -809,9 +911,8 @@ async function loadDayTradeScan() {
   if (!dtEls.scanGrid) return;
   dtEls.scanStatus.textContent = "Scanning daily setups…";
   try {
-    const response = await fetch(`${API_BASE}/api/daytrade/scan?limit=24`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "scan failed");
+    const response = await apiFetch("/api/daytrade/scan?limit=24");
+    const data = await parseJsonResponse(response, "Day trade scan failed");
     dtEls.scanStatus.textContent = `${data.hits} setup${data.hits === 1 ? "" : "s"} in ${data.scanned} symbols · ${data.source || "daily closes"}`;
     if (!(data.results || []).length) {
       dtEls.scanGrid.innerHTML = '<p class="watchlist-hint">No daily setups right now. The scanner reads daily closes, so quiet days come back empty.</p>';
@@ -859,9 +960,8 @@ async function buildDayTradePlan() {
   dtEls.planBtn.disabled = true;
   dtEls.planStatus.textContent = `Building the pre-trade plan for ${symbol}…`;
   try {
-    const response = await fetch(`${API_BASE}/api/daytrade/plan?${params.toString()}`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "plan failed");
+    const response = await apiFetch(`/api/daytrade/plan?${params.toString()}`);
+    const data = await parseJsonResponse(response, "Could not build plan");
     renderDayTradePlan(data);
   } catch (error) {
     dtEls.planStatus.textContent = `Could not build the plan: ${error.message}`;
@@ -969,9 +1069,8 @@ function renderDayTradePlan(data) {
 async function loadPaperTrades() {
   if (!dtEls.paperTable) return;
   try {
-    const response = await fetch(`${API_BASE}/api/daytrade/paper?limit=10`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "could not load the paper log");
+    const response = await apiFetch("/api/daytrade/paper?limit=10");
+    const data = await parseJsonResponse(response, "Could not load paper log");
     const trades = data.trades || [];
     const stats = data.stats || {};
     if (dtEls.paperStatus && !dayTradePlan) {
@@ -1033,13 +1132,12 @@ async function logPaperTrade() {
     target: dayTradePlan.plan.target,
   };
   try {
-    const response = await fetch(`${API_BASE}/api/daytrade/paper`, {
+    const response = await apiFetch("/api/daytrade/paper", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "could not log the trade");
+    await parseJsonResponse(response, "Could not log trade");
     await loadPaperTrades();
     await buildDayTradePlan();
   } catch (error) {
@@ -1054,13 +1152,12 @@ async function closePaperTrade(id, exitPrice) {
     return;
   }
   try {
-    const response = await fetch(`${API_BASE}/api/daytrade/paper/close`, {
+    const response = await apiFetch("/api/daytrade/paper/close", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: Number(id), exit_price: price }),
     });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "could not close the trade");
+    await parseJsonResponse(response, "Could not close trade");
     await loadPaperTrades();
     await buildDayTradePlan();
   } catch (error) {
@@ -1122,6 +1219,7 @@ function switchPlatformTab(tabName) {
       loadWatchlist(false);
     }
   } else if (target === "system") {
+    syncBackendUi();
     refreshCacheStats();
     loadRecentSearches();
     loadDhanStatus();
@@ -1238,9 +1336,8 @@ async function loadWatchlist(force = false) {
       limit: "8",
       refresh: force ? "1" : "0",
     });
-    const response = await fetch(`${API_BASE}/api/watchlist?${params.toString()}`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Watchlist scan failed.");
+    const response = await apiFetch(`/api/watchlist?${params.toString()}`);
+    const data = await parseJsonResponse(response, "Watchlist scan failed");
     watchlistData = data;
     renderWatchlist();
     setSourceBadge(els.watchlistCacheBadge, data.cache || { hit: Boolean(data.cached), source: data.cached ? "sqlite" : "live" });
@@ -1595,12 +1692,14 @@ function renderCacheSystemView(stats) {
     els.cacheNamespacesTable.querySelectorAll("[data-clear-ns]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const ns = btn.dataset.clearNs;
-        const res = await fetch(`${API_BASE}/api/cache/clear?namespace=${encodeURIComponent(ns)}`, { method: "POST" });
-        if (res.ok) {
-          const payload = await res.json();
+        try {
+          const res = await apiFetch(`/api/cache/clear?namespace=${encodeURIComponent(ns)}`, { method: "POST" });
+          const payload = await parseJsonResponse(res, "Could not clear cache namespace");
           if (ns === "watchlist") watchlistData = null;
           refreshCacheStats();
           setStatus(`Cleared ${payload.cleared} entries from "${ns}" SQLite cache.`);
+        } catch (error) {
+          setStatus(error.message || "Could not clear SQLite cache.", "error", null, Boolean(error.needsBackendConnect));
         }
       });
     });
@@ -1609,13 +1708,14 @@ function renderCacheSystemView(stats) {
 
 async function refreshCacheStats() {
   try {
-    const response = await fetch(`${API_BASE}/api/cache`);
-    if (!response.ok) return;
-    const stats = await response.json();
+    const response = await apiFetch("/api/cache");
+    const stats = await parseJsonResponse(response, "Could not load cache stats");
     els.cacheStatsText.textContent = `SQLite · ${stats.active_entries} cached · ${stats.total_hits} hits · ${formatBytes(stats.size_bytes)}`;
     renderCacheSystemView(stats);
   } catch {
-    // Ignore stats failure
+    if (isStaticHostingWithoutBackend() && els.cacheStatsText) {
+      els.cacheStatsText.textContent = "Static UI · Connect Backend";
+    }
   }
 }
 
@@ -1670,9 +1770,8 @@ function renderRecentHistoryTable(recent) {
 
 async function loadRecentSearches() {
   try {
-    const response = await fetch(`${API_BASE}/api/recent?limit=12`);
-    if (!response.ok) return;
-    const data = await response.json();
+    const response = await apiFetch("/api/recent?limit=12");
+    const data = await parseJsonResponse(response, "Could not load recent searches");
     const recent = data.recent || [];
     renderRecentHistoryTable(recent);
 
@@ -1725,9 +1824,8 @@ async function runAnalysis(forceRefresh = false) {
       ssl: "auto",
       refresh: forceRefresh ? "1" : "0",
     });
-    const response = await fetch(`${API_BASE}/api/analyze?${params.toString()}`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Analysis failed.");
+    const response = await apiFetch(`/api/analyze?${params.toString()}`);
+    const data = await parseJsonResponse(response, "Analysis failed");
     activeTimeframe = "daily";
     render(data);
     const dailyCandles = data.timeframe_charts?.daily?.candles?.length || data.chart_data?.length || 0;
@@ -1739,7 +1837,7 @@ async function runAnalysis(forceRefresh = false) {
     refreshCacheStats();
     loadRecentSearches();
   } catch (error) {
-    setStatus(error.message || String(error), "error");
+    setStatus(error.message || String(error), "error", null, Boolean(error.needsBackendConnect));
   } finally {
     skeletonEl.classList.add("hidden");
     els.analyzeBtn.disabled = false;
@@ -1852,22 +1950,136 @@ els.forceRefreshBtn.addEventListener("click", () => {
 
 els.clearCacheBtn.addEventListener("click", async () => {
   try {
-    const response = await fetch(`${API_BASE}/api/cache/clear`, { method: "POST" });
-    if (!response.ok) return;
-    const payload = await response.json();
+    const response = await apiFetch("/api/cache/clear", { method: "POST" });
+    const payload = await parseJsonResponse(response, "Could not clear SQLite cache");
     watchlistData = null;
     refreshCacheStats();
     setStatus(`Cleared ${payload.cleared} SQLite cache entries.`);
-  } catch {
-    setStatus("Could not clear SQLite cache.", "error");
+  } catch (error) {
+    setStatus(error.message || "Could not clear SQLite cache.", "error", null, Boolean(error.needsBackendConnect));
   }
 });
 
+function syncBackendUi() {
+  const base = getApiBase();
+  const hasSaved = Boolean(normalizeApiBase(localStorage.getItem(API_BASE_STORAGE_KEY)));
+  if (els.backendUrlInput) els.backendUrlInput.value = base;
+  if (els.backendTokenInput) els.backendTokenInput.value = getWriteToken();
+  if (els.backendModeBadge) {
+    els.backendModeBadge.classList.remove("cached", "live");
+    if (base) {
+      els.backendModeBadge.classList.add("live");
+      els.backendModeBadge.textContent = hasSaved ? "Custom Backend" : "Configured Backend";
+    } else if (window.location.hostname.endsWith(".github.io")) {
+      els.backendModeBadge.classList.add("cached");
+      els.backendModeBadge.textContent = "Static / No Backend";
+    } else {
+      els.backendModeBadge.classList.add("live");
+      els.backendModeBadge.textContent = "Same-Origin";
+    }
+  }
+  if (els.backendStatusText) {
+    if (base) {
+      els.backendStatusText.textContent = `Connected API target: ${base}${getWriteToken() ? " (write token saved)" : ""}`;
+    } else if (window.location.hostname.endsWith(".github.io")) {
+      els.backendStatusText.textContent = "GitHub Pages serves static files only. Enter your deployed backend URL (Render, Fly.io, Oracle) or http://127.0.0.1:8001.";
+    } else {
+      els.backendStatusText.textContent = "Using same-origin Python server (web_app.py). Set a custom URL here if pointing to another backend.";
+    }
+  }
+}
+
+async function testBackendConnection() {
+  if (!els.backendModeBadge) return false;
+  try {
+    const response = await apiFetch("/healthz");
+    const data = await parseJsonResponse(response, "Backend health check failed");
+    if (data.status === "ok") {
+      els.backendModeBadge.classList.remove("cached");
+      els.backendModeBadge.classList.add("live");
+      els.backendModeBadge.textContent = getApiBase() ? "Backend Online" : "Same-Origin Online";
+      return true;
+    }
+  } catch (error) {
+    els.backendModeBadge.classList.remove("live");
+    els.backendModeBadge.classList.add("cached");
+    els.backendModeBadge.textContent = "Unreachable";
+    if (els.backendStatusText) {
+      els.backendStatusText.textContent = error.message || "Could not reach /healthz.";
+    }
+  }
+  return false;
+}
+
+if (els.statusConnectBtn) {
+  els.statusConnectBtn.addEventListener("click", () => {
+    switchPlatformTab("system");
+    if (els.backendUrlInput) {
+      els.backendUrlInput.focus();
+      els.backendUrlInput.select();
+    }
+  });
+}
+
+if (els.backendTestBtn) {
+  els.backendTestBtn.addEventListener("click", async () => {
+    els.backendTestBtn.disabled = true;
+    try {
+      const ok = await testBackendConnection();
+      setStatus(ok ? `Backend connected (${getApiBase() || window.location.origin}).` : "Backend health check failed.", ok ? "" : "error");
+    } finally {
+      els.backendTestBtn.disabled = false;
+    }
+  });
+}
+
+if (els.backendConfigForm) {
+  els.backendConfigForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const rawUrl = els.backendUrlInput ? els.backendUrlInput.value : "";
+    const normalized = normalizeApiBase(rawUrl);
+    if (rawUrl.trim() && !normalized) {
+      setStatus("Enter a valid http:// or https:// backend URL (e.g. https://your-app.onrender.com).", "error");
+      return;
+    }
+    if (normalized) {
+      localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
+    } else {
+      localStorage.removeItem(API_BASE_STORAGE_KEY);
+    }
+    const token = els.backendTokenInput ? els.backendTokenInput.value.trim() : "";
+    if (token) {
+      localStorage.setItem(WRITE_TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(WRITE_TOKEN_STORAGE_KEY);
+    }
+    syncBackendUi();
+    const ok = await testBackendConnection();
+    if (ok) {
+      refreshCacheStats();
+      loadPinnedWatchlist();
+      loadRecentSearches();
+      loadDhanStatus();
+      runAnalysis(false);
+    } else {
+      setStatus(`Saved backend URL (${normalized || "same-origin"}), but /healthz did not respond with JSON.`, "error");
+    }
+  });
+}
+
+if (els.backendResetBtn) {
+  els.backendResetBtn.addEventListener("click", () => {
+    localStorage.removeItem(API_BASE_STORAGE_KEY);
+    localStorage.removeItem(WRITE_TOKEN_STORAGE_KEY);
+    syncBackendUi();
+    setStatus("Cleared saved backend URL and write token.");
+  });
+}
+
 async function loadDhanStatus() {
   try {
-    const response = await fetch(`${API_BASE}/api/dhan/config`);
-    if (!response.ok) return;
-    const info = await response.json();
+    const response = await apiFetch("/api/dhan/config");
+    const info = await parseJsonResponse(response, "Could not load DhanHQ status");
     if (els.dhanModeBadge) {
       els.dhanModeBadge.classList.remove("cached", "live");
       if (info.configured) {
@@ -1893,14 +2105,13 @@ if (els.dhanSyncBtn) {
     els.dhanSyncBtn.disabled = true;
     els.dhanSyncBtn.textContent = "Syncing…";
     try {
-      const response = await fetch(`${API_BASE}/api/dhan/sync`, { method: "POST" });
-      if (!response.ok) throw new Error("Dhan sync failed");
-      const data = await response.json();
+      const response = await apiFetch("/api/dhan/sync", { method: "POST" });
+      const data = await parseJsonResponse(response, "Dhan sync failed");
       refreshCacheStats();
       loadDhanStatus();
       setStatus(`Synced ${data.synced} instruments from DhanHQ public scrip master & NSE lists.`);
-    } catch {
-      setStatus("Could not sync DhanHQ scrip master.", "error");
+    } catch (error) {
+      setStatus(error.message || "Could not sync DhanHQ scrip master.", "error", null, Boolean(error.needsBackendConnect));
     } finally {
       els.dhanSyncBtn.disabled = false;
       els.dhanSyncBtn.textContent = "↻ Sync Dhan Master CSV";
@@ -1917,29 +2128,33 @@ if (els.dhanConfigForm) {
       setStatus("Enter both Dhan Client ID and Access Token.", "error");
       return;
     }
-    const response = await fetch(`${API_BASE}/api/dhan/config`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: clientId, access_token: accessToken }),
-    });
-    if (response.ok) {
+    try {
+      const response = await apiFetch("/api/dhan/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_id: clientId, access_token: accessToken }),
+      });
+      await parseJsonResponse(response, "Could not save DhanHQ credentials");
       els.dhanAccessToken.value = "";
       loadDhanStatus();
       setStatus("Saved DhanHQ API v2 credentials locally in SQLite.");
-    } else {
-      setStatus("Could not save DhanHQ credentials.", "error");
+    } catch (error) {
+      setStatus(error.message || "Could not save DhanHQ credentials.", "error", null, Boolean(error.needsBackendConnect));
     }
   });
 }
 
 if (els.dhanClearBtn) {
   els.dhanClearBtn.addEventListener("click", async () => {
-    const response = await fetch(`${API_BASE}/api/dhan/config`, { method: "DELETE" });
-    if (response.ok) {
+    try {
+      const response = await apiFetch("/api/dhan/config", { method: "DELETE" });
+      await parseJsonResponse(response, "Could not clear DhanHQ credentials");
       els.dhanClientId.value = "";
       els.dhanAccessToken.value = "";
       loadDhanStatus();
       setStatus("Cleared DhanHQ credentials; using public scrip master + Yahoo Finance.");
+    } catch (error) {
+      setStatus(error.message || "Could not clear DhanHQ credentials.", "error", null, Boolean(error.needsBackendConnect));
     }
   });
 }
@@ -1960,9 +2175,8 @@ if (els.backupExportBtn) {
   els.backupExportBtn.addEventListener("click", async () => {
     els.backupExportBtn.disabled = true;
     try {
-      const response = await fetch(`${API_BASE}/api/backup`);
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || "could not build the backup");
+      const response = await apiFetch("/api/backup");
+      const data = await parseJsonResponse(response, "Could not build the backup");
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -2001,13 +2215,12 @@ if (els.backupImportBtn) {
       } catch {
         throw new Error("that file is not valid JSON");
       }
-      const response = await fetch(`${API_BASE}/api/backup/restore`, {
+      const response = await apiFetch("/api/backup/restore", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || "could not restore that backup");
+      const data = await parseJsonResponse(response, "Could not restore that backup");
       const restored = data.restored || {};
       await loadPaperTrades();
       loadDhanStatus();
@@ -2028,9 +2241,8 @@ if (els.backupImportBtn) {
 
 async function loadPinnedWatchlist() {
   try {
-    const response = await fetch(`${API_BASE}/api/watchlist/saved`);
-    if (!response.ok) return;
-    const data = await response.json();
+    const response = await apiFetch("/api/watchlist/saved");
+    const data = await parseJsonResponse(response, "Could not load saved watchlist");
     savedWatchlistItems = data.items || [];
     pinnedWatchlist = new Set(savedWatchlistItems.map((item) => item.symbol));
     renderSavedWatchlist();
@@ -2042,7 +2254,7 @@ async function loadPinnedWatchlist() {
 
 async function togglePinnedWatchlistItem(item) {
   try {
-    const response = await fetch(`${API_BASE}/api/watchlist/toggle`, {
+    const response = await apiFetch("/api/watchlist/toggle", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2052,8 +2264,7 @@ async function togglePinnedWatchlistItem(item) {
         category: item.category || "Stocks",
       }),
     });
-    if (!response.ok) return;
-    const data = await response.json();
+    const data = await parseJsonResponse(response, "Could not update watchlist");
     savedWatchlistItems = data.items || [];
     pinnedWatchlist = new Set(savedWatchlistItems.map((row) => row.symbol));
     renderSavedWatchlist();
@@ -2062,8 +2273,8 @@ async function togglePinnedWatchlistItem(item) {
       renderSearchDropdown(searchLastQuery, allSearchResults);
     }
     setStatus(`${data.pinned ? "Added" : "Removed"} ${item.ticker || item.symbol} ${data.pinned ? "to" : "from"} saved watchlist.`);
-  } catch {
-    // Ignore toggle failure
+  } catch (error) {
+    setStatus(error.message || "Could not update saved watchlist.", "error", null, Boolean(error.needsBackendConnect));
   }
 }
 
@@ -2296,12 +2507,8 @@ async function fetchSearchSuggestions(query) {
       limit: "30",
       remote: "0",
     });
-    const response = await fetch(`${API_BASE}/api/search?${localParams.toString()}`, { signal });
-    if (!response.ok) {
-      renderSearchDropdown(query, clientFallbackSearch(query));
-      return;
-    }
-    const data = await response.json();
+    const response = await apiFetch(`/api/search?${localParams.toString()}`, { signal });
+    const data = await parseJsonResponse(response, "Search failed");
     const localResults = data.results || [];
     renderSearchDropdown(query, localResults);
 
@@ -2317,12 +2524,10 @@ async function fetchSearchSuggestions(query) {
         remote: needsRemote ? "1" : "0",
         quotes: "1",
       });
-      const remoteRes = await fetch(`${API_BASE}/api/search?${remoteParams.toString()}`, { signal });
-      if (remoteRes.ok) {
-        const remoteData = await remoteRes.json();
-        if ((remoteData.results || []).length > 0) {
-          renderSearchDropdown(query, remoteData.results);
-        }
+      const remoteRes = await apiFetch(`/api/search?${remoteParams.toString()}`, { signal });
+      const remoteData = await parseJsonResponse(remoteRes, "Quote lookup failed");
+      if ((remoteData.results || []).length > 0) {
+        renderSearchDropdown(query, remoteData.results);
       }
     }
   } catch (error) {
@@ -2423,6 +2628,7 @@ document.addEventListener("keydown", (event) => {
 applyTheme(localStorage.getItem("dhan_theme") || "dark");
 const initialHashTab = (window.location.hash || "").replace("#", "");
 switchPlatformTab(initialHashTab || localStorage.getItem("dhan_active_tab") || "terminal");
+syncBackendUi();
 refreshCacheStats();
 loadPinnedWatchlist();
 loadRecentSearches();

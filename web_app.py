@@ -85,6 +85,25 @@ WRITE_TOKEN = (os.environ.get("WRITE_TOKEN") or "").strip()
 WRITE_COOKIE_NAME = "stock_analyzer_write_token"
 WRITE_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
 
+DEFAULT_CORS_ORIGINS = ("https://anshgoyal1.github.io",)
+
+
+def normalize_origin(value: str) -> str:
+    parsed = urlparse((value or "").strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme.lower()}://{normalize_public_host(parsed.netloc)}"
+
+
+ALLOWED_CORS_ORIGINS = frozenset(
+    origin
+    for origin in (
+        normalize_origin(part)
+        for part in (*DEFAULT_CORS_ORIGINS, *(os.environ.get("CORS_ORIGINS") or "").split(","))
+    )
+    if origin
+)
+
 
 def tokens_match(supplied: str, expected: str) -> bool:
     """Constant-time compare that tolerates non-ASCII input instead of raising."""
@@ -138,10 +157,18 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         print(f"{self.address_string()} - {format % args}")
 
+    def send_cors_headers(self) -> None:
+        origin = self.cors_origin()
+        if not origin:
+            return
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
+
     def send_json(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_cors_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if not getattr(self, "_head_only", False):
@@ -154,6 +181,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-store")
+        self.send_cors_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if not getattr(self, "_head_only", False):
@@ -180,8 +208,16 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_OPTIONS(self) -> None:
-        # No CORS headers are advertised, so cross-origin preflight fails by design.
         self.send_response(204)
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Write-Token")
+            self.send_header("Access-Control-Max-Age", "600")
+            if (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -213,16 +249,28 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             and all(part.isdigit() and 0 <= int(part) <= 255 for part in parts[1:])
         )
 
+    def cors_origin(self) -> str | None:
+        """Return the request Origin if it is an allow-listed frontend origin."""
+        raw = (self.headers.get("Origin") or "").strip()
+        if not raw:
+            return None
+        normalized = normalize_origin(raw)
+        if not normalized or normalized not in ALLOWED_CORS_ORIGINS:
+            return None
+        return raw
+
     def origin_allowed(self) -> bool:
-        """Allow writes only from this server's own origin or from non-browser clients."""
+        """Allow writes from this server's own origin, allow-listed frontends, or CLI clients."""
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return True
         parsed_origin = urlparse(origin)
         if parsed_origin.scheme not in {"http", "https"} or not parsed_origin.netloc:
             return False
-        host = (self.headers.get("Host") or "").strip().lower()
-        return bool(host) and parsed_origin.netloc.lower() == host
+        if normalize_origin(origin) in ALLOWED_CORS_ORIGINS:
+            return True
+        host = normalize_public_host(self.headers.get("Host") or "")
+        return bool(host) and normalize_public_host(parsed_origin.netloc) == host
 
     def host_allowed(self) -> bool:
         """Loopback, or a hostname this deployment explicitly allow-listed."""

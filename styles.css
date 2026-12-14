@@ -707,6 +707,13 @@ button:disabled {
   background: var(--bearish-soft);
 }
 
+.status-action {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+
 .source-badge {
   display: inline-flex;
   align-items: center;
