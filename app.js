@@ -17,7 +17,7 @@ const jumpTabBtns = [...document.querySelectorAll("[data-jump-tab]")];
 const API_BASE_STORAGE_KEY = "stock_analyzer_api_base";
 const WRITE_TOKEN_STORAGE_KEY = "stock_analyzer_write_token";
 // Set your deployed Render / Fly.io / Oracle backend origin here if you want GitHub Pages
-// to connect automatically without entering a Backend URL in Cache & History.
+// to connect automatically without entering a Backend URL in Settings & History.
 const DEFAULT_PUBLIC_API_BASE = "";
 
 function normalizeApiBase(raw) {
@@ -116,10 +116,6 @@ const els = {
   themeToggle: document.querySelector("#theme-toggle"),
   themeIcon: document.querySelector("#theme-icon"),
   themeLabel: document.querySelector("#theme-label"),
-  cachePill: document.querySelector("#cache-pill"),
-  cacheStatsText: document.querySelector("#cache-stats-text"),
-  clearCacheBtn: document.querySelector("#clear-cache-btn"),
-  refreshStatsBtn: document.querySelector("#refresh-stats-btn"),
   recentGroup: document.querySelector("#recent-group"),
   recentList: document.querySelector("#recent-list"),
   savedWatchCount: document.querySelector("#saved-watch-count"),
@@ -184,9 +180,6 @@ const els = {
   ticketTp: document.querySelector("#ticket-tp"),
   ticketSl: document.querySelector("#ticket-sl"),
   ticketSummary: document.querySelector("#ticket-summary"),
-  dbPathLabel: document.querySelector("#db-path-label"),
-  cacheOverviewGrid: document.querySelector("#cache-overview-grid"),
-  cacheNamespacesTable: document.querySelector("#cache-namespaces-table"),
   recentHistoryTable: document.querySelector("#recent-history-table"),
   dhanStatusText: document.querySelector("#dhan-status-text"),
   dhanModeBadge: document.querySelector("#dhan-mode-badge"),
@@ -1220,7 +1213,6 @@ function switchPlatformTab(tabName) {
     }
   } else if (target === "system") {
     syncBackendUi();
-    refreshCacheStats();
     loadRecentSearches();
     loadDhanStatus();
   }
@@ -1342,7 +1334,6 @@ async function loadWatchlist(force = false) {
     renderWatchlist();
     setSourceBadge(els.watchlistCacheBadge, data.cache || { hit: Boolean(data.cached), source: data.cached ? "sqlite" : "live" });
     els.watchlistStatus.textContent = `${data.analyzed_count}/${data.universe_count} stocks ranked at ${data.generated_at}`;
-    refreshCacheStats();
   } catch (error) {
     els.watchlistStatus.textContent = error.message || String(error);
     els.watchlistGrid.innerHTML = `<article class="watch-card"><h4>Watchlist unavailable</h4><p class="company">${escapeHtml(error.message || String(error))}</p></article>`;
@@ -1643,82 +1634,6 @@ function render(data) {
   });
 }
 
-function renderCacheSystemView(stats) {
-  if (!stats) return;
-  if (els.dbPathLabel) {
-    els.dbPathLabel.textContent = `Database: ${stats.db_path || "data/stock_cache.db"}`;
-  }
-  if (els.cacheOverviewGrid) {
-    els.cacheOverviewGrid.innerHTML = [
-      `<div class="level-card"><div class="level-top"><span>Active Entries</span></div><strong class="mono">${stats.active_entries ?? 0}</strong></div>`,
-      `<div class="level-card"><div class="level-top"><span>Total Entries</span></div><strong class="mono">${stats.total_entries ?? 0}</strong></div>`,
-      `<div class="level-card"><div class="level-top"><span>Cache Hits</span></div><strong class="mono up-text">${stats.total_hits ?? 0}</strong></div>`,
-      `<div class="level-card"><div class="level-top"><span>SQLite DB Size</span></div><strong class="mono">${formatBytes(stats.size_bytes)}</strong></div>`,
-    ].join("");
-  }
-  if (els.cacheNamespacesTable) {
-    const entries = Object.entries(stats.namespaces || {});
-    els.cacheNamespacesTable.innerHTML = entries.length
-      ? `
-        <table class="cache-table">
-          <thead>
-            <tr>
-              <th>Namespace</th>
-              <th>Active</th>
-              <th>Total</th>
-              <th>Hits</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${entries
-              .map(
-                ([ns, info]) => `
-                  <tr>
-                    <td><strong class="mono">${escapeHtml(ns)}</strong></td>
-                    <td class="mono">${info.active}</td>
-                    <td class="mono">${info.total}</td>
-                    <td class="mono">${info.hits}</td>
-                    <td><button type="button" class="link-btn" data-clear-ns="${escapeHtml(ns)}">Clear ${escapeHtml(ns)}</button></td>
-                  </tr>
-                `,
-              )
-              .join("")}
-          </tbody>
-        </table>
-      `
-      : `<p class="empty">No cached namespaces stored yet.</p>`;
-
-    els.cacheNamespacesTable.querySelectorAll("[data-clear-ns]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const ns = btn.dataset.clearNs;
-        try {
-          const res = await apiFetch(`/api/cache/clear?namespace=${encodeURIComponent(ns)}`, { method: "POST" });
-          const payload = await parseJsonResponse(res, "Could not clear cache namespace");
-          if (ns === "watchlist") watchlistData = null;
-          refreshCacheStats();
-          setStatus(`Cleared ${payload.cleared} entries from "${ns}" SQLite cache.`);
-        } catch (error) {
-          setStatus(error.message || "Could not clear SQLite cache.", "error", null, Boolean(error.needsBackendConnect));
-        }
-      });
-    });
-  }
-}
-
-async function refreshCacheStats() {
-  try {
-    const response = await apiFetch("/api/cache");
-    const stats = await parseJsonResponse(response, "Could not load cache stats");
-    els.cacheStatsText.textContent = `SQLite · ${stats.active_entries} cached · ${stats.total_hits} hits · ${formatBytes(stats.size_bytes)}`;
-    renderCacheSystemView(stats);
-  } catch {
-    if (isStaticHostingWithoutBackend() && els.cacheStatsText) {
-      els.cacheStatsText.textContent = "Static UI · Connect Backend";
-    }
-  }
-}
-
 function renderRecentHistoryTable(recent) {
   if (!els.recentHistoryTable) return;
   if (!recent.length) {
@@ -1834,7 +1749,6 @@ async function runAnalysis(forceRefresh = false) {
       "",
       data.cache,
     );
-    refreshCacheStats();
     loadRecentSearches();
   } catch (error) {
     setStatus(error.message || String(error), "error", null, Boolean(error.needsBackendConnect));
@@ -1907,19 +1821,6 @@ jumpTabBtns.forEach((btn) => {
   });
 });
 
-if (els.cachePill) {
-  els.cachePill.addEventListener("click", () => {
-    switchPlatformTab("system");
-  });
-}
-
-if (els.refreshStatsBtn) {
-  els.refreshStatsBtn.addEventListener("click", () => {
-    refreshCacheStats();
-    loadRecentSearches();
-  });
-}
-
 if (els.heroPinBtn) {
   els.heroPinBtn.addEventListener("click", () => {
     if (!activeData) return;
@@ -1946,18 +1847,6 @@ els.refreshWatchlist.addEventListener("click", () => {
 
 els.forceRefreshBtn.addEventListener("click", () => {
   runAnalysis(true);
-});
-
-els.clearCacheBtn.addEventListener("click", async () => {
-  try {
-    const response = await apiFetch("/api/cache/clear", { method: "POST" });
-    const payload = await parseJsonResponse(response, "Could not clear SQLite cache");
-    watchlistData = null;
-    refreshCacheStats();
-    setStatus(`Cleared ${payload.cleared} SQLite cache entries.`);
-  } catch (error) {
-    setStatus(error.message || "Could not clear SQLite cache.", "error", null, Boolean(error.needsBackendConnect));
-  }
 });
 
 function syncBackendUi() {
@@ -2056,7 +1945,6 @@ if (els.backendConfigForm) {
     syncBackendUi();
     const ok = await testBackendConnection();
     if (ok) {
-      refreshCacheStats();
       loadPinnedWatchlist();
       loadRecentSearches();
       loadDhanStatus();
@@ -2107,7 +1995,6 @@ if (els.dhanSyncBtn) {
     try {
       const response = await apiFetch("/api/dhan/sync", { method: "POST" });
       const data = await parseJsonResponse(response, "Dhan sync failed");
-      refreshCacheStats();
       loadDhanStatus();
       setStatus(`Synced ${data.synced} instruments from DhanHQ public scrip master & NSE lists.`);
     } catch (error) {
@@ -2629,7 +2516,6 @@ applyTheme(localStorage.getItem("dhan_theme") || "dark");
 const initialHashTab = (window.location.hash || "").replace("#", "");
 switchPlatformTab(initialHashTab || localStorage.getItem("dhan_active_tab") || "terminal");
 syncBackendUi();
-refreshCacheStats();
 loadPinnedWatchlist();
 loadRecentSearches();
 runAnalysis(false);

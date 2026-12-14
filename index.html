@@ -12,10 +12,6 @@
         <div class="brand">
           <div class="brand-meta">
             <span class="eyebrow">NSE · BSE Platform</span>
-            <button id="cache-pill" class="cache-pill-btn" type="button" title="Open Cache &amp; History tab">
-              <span class="cache-dot"></span>
-              <span id="cache-stats-text">SQLite Cache Ready</span>
-            </button>
             <button id="theme-toggle" class="theme-toggle" type="button" title="Toggle Light/Dark theme (Shortcut: T)">
               <span id="theme-icon">☀</span>
               <span id="theme-label">Light</span>
@@ -115,7 +111,7 @@
         </button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="system">
           <span class="nav-icon" aria-hidden="true">⚙</span>
-          <span>Cache &amp; History</span>
+          <span>Settings &amp; History</span>
         </button>
       </nav>
 
@@ -537,7 +533,7 @@
         </div>
       </section>
 
-      <!-- TAB 6: CACHE & HISTORY -->
+      <!-- TAB 6: SETTINGS & HISTORY -->
       <section class="tab-view hidden" id="view-system" data-view="system" role="tabpanel">
         <div class="workspace-stack">
           <article class="panel">
@@ -577,21 +573,6 @@
                 <button id="backend-reset-btn" type="button" class="danger-button">Reset</button>
               </div>
             </form>
-          </article>
-
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h3>SQLite Local Cache</h3>
-                <p id="db-path-label">Local cache telemetry &amp; namespace storage</p>
-              </div>
-              <div class="watchlist-actions">
-                <button id="refresh-stats-btn" class="secondary-button" type="button">↻ Refresh Stats</button>
-                <button id="clear-cache-btn" class="danger-button" type="button">Clear All Cache</button>
-              </div>
-            </div>
-            <div id="cache-overview-grid" class="levels compact-levels"></div>
-            <div id="cache-namespaces-table" class="cache-table-wrap"></div>
           </article>
 
           <article class="panel">
@@ -655,6 +636,6 @@
       </section>
     </main>
 
-    <script src="app.js?v=20261214-pages" defer></script>
+    <script src="app.js?v=20261214-no-cache-ui" defer></script>
   </body>
 </html>
