@@ -26,11 +26,16 @@ Console → Compute → Instances → Create instance.
 - **Boot volume:** 50 GB is plenty (block storage is capped at 200 GB total).
 - Add your SSH public key. Note the public IP.
 
-## 2. Open the web ports
+## 2. Firewall ports (skip if using Cloudflare Tunnel)
 
-Two separate firewalls sit in front of the instance and both must allow the
-traffic. First, the VCN's security list: Networking → VCN → Security Lists →
-default → Add Ingress Rules for TCP `80` and `443` from `0.0.0.0/0`.
+If you use **Cloudflare Tunnel** (recommended in Step 5A), you do **not** need to
+open ports `80` or `443` — `cloudflared` connects outbound over HTTPS and
+forwards traffic locally to `127.0.0.1:8000`. Keep only SSH (`22`) open.
+
+If you use **Caddy** (Step 5B), two separate firewalls sit in front of the
+instance and both must allow traffic. First, the VCN's security list: Networking
+→ VCN → Security Lists → default → Add Ingress Rules for TCP `80` and `443` from
+`0.0.0.0/0`.
 
 Then on the box itself. Oracle's Ubuntu images ship an iptables ruleset that
 rejects everything except SSH:
@@ -83,7 +88,67 @@ systemctl status stock-analyzer --no-pager
 journalctl -u stock-analyzer -n 30 --no-pager     # expect: "Writes also accepted for public host(s): ..."
 ```
 
-## 5. TLS with Caddy
+## 5A. TLS with Cloudflare Tunnel (Recommended)
+
+Use a Cloudflare Tunnel when you want HTTPS without opening ports `80`/`443` on
+your Oracle VM or managing Caddy/TLS certificates.
+
+### Option 1: Permanent Named Tunnel (if you have a domain on Cloudflare)
+
+1. Install `cloudflared` on the Oracle Ubuntu VM:
+
+```bash
+sudo mkdir -p --mode=0755 /usr/share/keyrings
+curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" | sudo tee /etc/apt/sources.list.d/cloudflared.list
+sudo apt-get update && sudo apt-get install -y cloudflared
+```
+
+2. In the Cloudflare dashboard (**Zero Trust** → **Networks** → **Tunnels** →
+   **Create a tunnel** → **Cloudflared**):
+   - Name the tunnel (e.g. `stock-analyzer`).
+   - Install the connector on the VM using the generated token command:
+     ```bash
+     sudo cloudflared service install <TUNNEL_TOKEN>
+     ```
+   - Add a **Published application route** (Public Hostname):
+     - **Subdomain / Domain:** e.g. `stocks.yourdomain.com`
+     - **Service:** `HTTP` → `http://127.0.0.1:8000`
+3. Make sure `PUBLIC_HOSTS` in `/etc/systemd/system/stock-analyzer.service`
+   matches that exact hostname (`stocks.yourdomain.com`), then run:
+   `sudo systemctl daemon-reload && sudo systemctl restart stock-analyzer`.
+4. (Optional) Put Cloudflare Access in front of `stocks.yourdomain.com` in
+   **Zero Trust** → **Access** → **Applications**, or rely on `WRITE_TOKEN` for
+   write protection.
+5. Connect the GitHub Pages frontend (`https://anshgoyal1.github.io/Stock-analyser/`):
+   - Either paste `https://stocks.yourdomain.com` (+ optional `WRITE_TOKEN`) into
+     **Cache & History → Backend Server Connection**, or set
+     `DEFAULT_PUBLIC_API_BASE = "https://stocks.yourdomain.com"` in `app.js` and
+     push to GitHub.
+
+### Option 2: Quick Tunnel (no domain required, temporary URL)
+
+If you do not have a domain yet, you can test immediately with a temporary
+`trycloudflare.com` URL:
+
+```bash
+# Install cloudflared first using the apt commands in Option 1, then run:
+cloudflared tunnel --url http://127.0.0.1:8000
+```
+
+Or run it in the background with systemd:
+
+```bash
+sudo cp deploy/systemd/cloudflared-quick.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cloudflared-quick
+journalctl -u cloudflared-quick -n 30 --no-pager   # copy the https://*.trycloudflare.com URL
+```
+
+Set `PUBLIC_HOSTS` to that printed `*.trycloudflare.com` hostname if you need
+writes (Quick Tunnel URLs change whenever `cloudflared` restarts).
+
+## 5B. TLS with Caddy (Alternative)
 
 Point an A record for your hostname at the instance's public IP first, then:
 
@@ -140,8 +205,8 @@ gate — reads stay public.
 - **Back up the database.** It holds the paper trade log and the Dhan token:
   `sudo cp /opt/stock-analyser/data/stock_cache.db ~/stock_cache-$(date +%F).db`,
   and copy it off the box.
-- **No accounts.** The UI accepts Dhan broker credentials, so keep the Caddy
-  `basic_auth` block enabled, or restrict the hostname. `WRITE_TOKEN` stops
-  strangers from *changing* anything, but reads (prices, charts, the paper-trade
-  log) are still public.
+- **No accounts.** The UI accepts Dhan broker credentials, so keep Cloudflare
+  Access (or Caddy `basic_auth`) enabled, or restrict the hostname.
+  `WRITE_TOKEN` stops strangers from *changing* anything, but reads (prices,
+  charts, the paper-trade log) are still public.
 - **Updating:** `cd /opt/stock-analyser && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart stock-analyzer`.

@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hmac
+import importlib
 import json
 import mimetypes
 import os
@@ -12,6 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from cache_db import (
@@ -29,16 +32,35 @@ from cache_db import (
     set_dhan_credentials,
     toggle_pinned_watchlist,
 )
-from day_trade import DayTradeError, build_day_trade_plan, scan_daily_setups
-from dhan_client import get_dhan_status
-from stock_analyzer import (
-    DEFAULT_WATCHLIST_UNIVERSE,
-    analyze,
-    build_watchlist,
-    result_to_payload,
-    yahoo_get_json,
-)
-from stock_search import fuzzy_search_stocks, sync_nse_master_catalog
+
+
+@functools.lru_cache(maxsize=None)
+def _mod(name: str) -> Any:
+    """Lazy-import heavy data modules after the HTTP port is bound."""
+    return importlib.import_module(name)
+
+
+def _should_defer_catalog_sync() -> bool:
+    flag = (os.environ.get("DEFER_CATALOG_SYNC") or "").strip().lower()
+    if flag in {"1", "true", "yes"}:
+        return True
+    if flag in {"0", "false", "no"}:
+        return False
+    return bool(os.environ.get("RENDER"))
+
+
+def _startup_warmup() -> None:
+    """Warm heavy modules in the background so /healthz responds before imports finish."""
+    for name in ("dhan_client", "stock_search", "stock_analyzer", "day_trade"):
+        try:
+            _mod(name)
+        except Exception:
+            pass
+    if not _should_defer_catalog_sync():
+        try:
+            _mod("stock_search").sync_nse_master_catalog()
+        except Exception:
+            pass
 
 
 ROOT = Path(__file__).resolve().parent
@@ -421,7 +443,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Both client_id and access_token are required."}, 400)
                 return
             set_dhan_credentials(client_id, access_token)
-            self.send_json(get_dhan_status())
+            self.send_json(_mod("dhan_client").get_dhan_status())
             return
         if parsed.path == "/api/backup/restore":
             content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -443,11 +465,11 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_json({"error": str(exc)}, 400)
                 return
-            self.send_json({"restored": restored, "dhan": get_dhan_status()})
+            self.send_json({"restored": restored, "dhan": _mod("dhan_client").get_dhan_status()})
             return
         if parsed.path == "/api/dhan/sync":
-            synced = sync_nse_master_catalog(force=True)
-            self.send_json({"synced": synced, "stats": get_cache_stats(), "dhan": get_dhan_status()})
+            synced = _mod("stock_search").sync_nse_master_catalog(force=True)
+            self.send_json({"synced": synced, "stats": get_cache_stats(), "dhan": _mod("dhan_client").get_dhan_status()})
             return
         if parsed.path in {"/api/daytrade/paper", "/api/daytrade/paper/close"}:
             content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -493,7 +515,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/dhan/config":
             clear_dhan_credentials()
-            self.send_json(get_dhan_status())
+            self.send_json(_mod("dhan_client").get_dhan_status())
             return
         self.send_error(404)
 
@@ -513,7 +535,8 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                result = analyze(
+                sa = _mod("stock_analyzer")
+                result = sa.analyze(
                     stock_query=stock,
                     period=period,
                     interval=interval,
@@ -521,7 +544,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                     ssl_verify=ssl_verify,
                     use_cache=not force,
                 )
-                self.send_json(result_to_payload(result))
+                self.send_json(sa.result_to_payload(result))
             except ValueError as exc:
                 self.send_json({"error": str(exc)}, 404)
             except Exception as exc:
@@ -539,7 +562,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                payload = build_watchlist(
+                payload = _mod("stock_analyzer").build_watchlist(
                     ssl_verify=ssl_verify,
                     limit=limit,
                     use_cache=not force,
@@ -561,14 +584,14 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             include_remote = (params.get("remote") or ["1"])[0] == "1"
             enrich_quotes = (params.get("quotes") or ["0"])[0] == "1"
             ssl_verify = (params.get("ssl") or ["auto"])[0]
-            results = fuzzy_search_stocks(
+            results = _mod("stock_search").fuzzy_search_stocks(
                 query,
                 category=category,
                 limit=limit,
                 include_remote=include_remote,
                 enrich_quotes=enrich_quotes,
                 ssl_verify=ssl_verify,
-                yahoo_fetcher=yahoo_get_json,
+                yahoo_fetcher=_mod("stock_analyzer").yahoo_get_json,
             )
             self.send_json({"query": query, "category": category, "results": results})
             return
@@ -610,7 +633,11 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                 return
             symbols = [s for s in (params.get("symbols") or [""])[0].split(",") if s.strip()]
             try:
-                payload = scan_daily_setups(symbols or DEFAULT_WATCHLIST_UNIVERSE, limit=limit)
+                dt_mod = _mod("day_trade")
+                payload = dt_mod.scan_daily_setups(
+                    symbols or _mod("stock_analyzer").DEFAULT_WATCHLIST_UNIVERSE,
+                    limit=limit,
+                )
             except Exception as exc:
                 self.send_json({"error": f"scan failed: {exc}"}, 502)
                 return
@@ -637,8 +664,9 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_json({"error": str(exc)}, 400)
                 return
+            dt_mod = _mod("day_trade")
             try:
-                payload = build_day_trade_plan(
+                payload = dt_mod.build_day_trade_plan(
                     symbol,
                     budget=budget,
                     max_loss=max_loss,
@@ -647,7 +675,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
                     or_minutes=or_minutes,
                     replays=replays,
                 )
-            except DayTradeError as exc:
+            except dt_mod.DayTradeError as exc:
                 self.send_json({"error": str(exc)}, 400)
                 return
             except Exception as exc:
@@ -676,7 +704,7 @@ class AnalyzerHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/dhan/config":
-            self.send_json(get_dhan_status())
+            self.send_json(_mod("dhan_client").get_dhan_status())
             return
 
         if parsed.path in {"/", "/index.html"}:
@@ -704,9 +732,9 @@ def main() -> None:
     parser.add_argument("--port", default=int(os.environ.get("PORT", "8000")), type=int)
     args = parser.parse_args()
 
-    threading.Thread(target=sync_nse_master_catalog, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), AnalyzerHandler)
     print(f"Stock analyzer UI running at http://{args.host}:{args.port}", flush=True)
+    threading.Thread(target=_startup_warmup, daemon=True).start()
     if ALLOWED_PUBLIC_HOSTS:
         allowed = ", ".join(sorted(ALLOWED_PUBLIC_HOSTS))
         print(f"Writes also accepted for public host(s): {allowed}", flush=True)

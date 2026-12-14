@@ -983,5 +983,44 @@ class CorsAndOriginTest(unittest.TestCase):
             web_app.WRITE_TOKEN = orig_token
 
 
+class RenderStartupTest(unittest.TestCase):
+    def test_defer_catalog_sync_env_flags(self):
+        import os
+        import web_app
+
+        orig_defer = os.environ.get("DEFER_CATALOG_SYNC")
+        orig_render = os.environ.get("RENDER")
+        try:
+            os.environ.pop("DEFER_CATALOG_SYNC", None)
+            os.environ.pop("RENDER", None)
+            self.assertFalse(web_app._should_defer_catalog_sync())
+
+            os.environ["RENDER"] = "true"
+            self.assertTrue(web_app._should_defer_catalog_sync())
+
+            os.environ["DEFER_CATALOG_SYNC"] = "0"
+            self.assertFalse(web_app._should_defer_catalog_sync())
+
+            os.environ.pop("RENDER", None)
+            os.environ["DEFER_CATALOG_SYNC"] = "1"
+            self.assertTrue(web_app._should_defer_catalog_sync())
+        finally:
+            if orig_defer is None:
+                os.environ.pop("DEFER_CATALOG_SYNC", None)
+            else:
+                os.environ["DEFER_CATALOG_SYNC"] = orig_defer
+            if orig_render is None:
+                os.environ.pop("RENDER", None)
+            else:
+                os.environ["RENDER"] = orig_render
+
+    def test_lazy_module_loader_resolves_dhan_and_search(self):
+        import web_app
+
+        status = web_app._mod("dhan_client").get_dhan_status()
+        self.assertIn("configured", status)
+        self.assertIs(web_app._mod("stock_search"), web_app._mod("stock_search"))
+
+
 if __name__ == "__main__":
     unittest.main()

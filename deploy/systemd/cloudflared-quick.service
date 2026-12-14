@@ -1,0 +1,14 @@
+[Unit]
+Description=Cloudflare Quick Tunnel for Stock Analyzer (temporary trycloudflare.com URL)
+After=network-online.target stock-analyzer.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+ExecStart=/usr/bin/cloudflared tunnel --url http://127.0.0.1:8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

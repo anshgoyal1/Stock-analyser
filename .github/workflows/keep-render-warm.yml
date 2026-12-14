@@ -1,0 +1,22 @@
+name: Keep Render Backend Warm
+
+on:
+  schedule:
+    # Every 12 minutes during Indian market hours (08:30-16:18 IST / 03:00-10:48 UTC, Mon-Fri)
+    - cron: "*/12 3-10 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /healthz if configured
+        env:
+          RENDER_HEALTH_URL: ${{ vars.RENDER_HEALTH_URL }}
+        run: |
+          if [ -z "$RENDER_HEALTH_URL" ]; then
+            echo "Set repository variable RENDER_HEALTH_URL (e.g. https://your-app.onrender.com/healthz) to enable keep-warm pings."
+            exit 0
+          fi
+          curl -fsS --max-time 60 "$RENDER_HEALTH_URL"
+          echo ""

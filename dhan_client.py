@@ -6,7 +6,6 @@ import datetime as dt
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 import requests
 
 from cache_db import cache_get, cache_set, get_dhan_credentials
@@ -189,6 +188,7 @@ def fetch_dhan_daily_history(
         return None
 
     from_date, to_date = _period_to_dates(period)
+    import pandas as pd
     req_body = {
         "securityId": str(security_id),
         "exchangeSegment": exchange_segment,
