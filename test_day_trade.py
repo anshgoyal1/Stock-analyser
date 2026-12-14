@@ -597,6 +597,62 @@ class TradingViewFundamentalsTest(unittest.TestCase):
         self.assertIsNone(sa.trailing_pe_from(None, 44.44))
         self.assertIsNone(sa.trailing_pe_from(2266.0, -8.12))
 
+    def test_bharatstock_fills_the_ttm_eps_when_tradingview_is_refused(self):
+        # On Render TradingView answers 403, so BharatStock supplies the TTM earnings:
+        # its four-quarter basis gives COFORGE about 50.95, not Tickertape's 44.44.
+        tickertape = {
+            "company_name": "Coforge",
+            "currency": "INR",
+            "fundamentals": {"trailing_pe": 50.675, "eps_trailing": 44.44},
+        }
+        with mock.patch.object(sa, "tickertape_fundamentals", return_value=tickertape), \
+                mock.patch.object(sa, "tradingview_fundamentals", return_value=None), \
+                mock.patch.object(sa, "bharatstock_ttm_eps", return_value=50.95), \
+                mock.patch.object(sa, "stockanalysis_forward_estimate", return_value=None):
+            _, _, fund = sa.extract_fundamentals(
+                "COFORGE.NS", None, use_cache=False, price=2252.0
+            )
+
+        self.assertAlmostEqual(fund["eps_trailing"], 50.95, places=6)
+        self.assertAlmostEqual(fund["trailing_pe"], 2252.0 / 50.95, places=4)
+
+    def test_bharatstock_prefers_diluted_eps_and_charges_one_request(self):
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {
+            "data": {"ticker": "COFORGE", "metrics": {"diluted_eps": 50.95, "eps": 50.10}}
+        }
+        with mock.patch.object(sa, "BHARATSTOCK_API_KEY", "bsk_live_test"), \
+                mock.patch.object(sa, "_bharatstock_quota_used", return_value=0), \
+                mock.patch.object(sa, "_bharatstock_quota_store") as store, \
+                mock.patch.object(sa, "bharatstock_get", return_value=response):
+            eps = sa.bharatstock_ttm_eps("COFORGE.NS", "auto", [])
+
+        self.assertAlmostEqual(eps, 50.95, places=6)
+        store.assert_called_once_with(1)
+
+    def test_bharatstock_needs_a_key(self):
+        with mock.patch.object(sa, "BHARATSTOCK_API_KEY", ""), \
+                mock.patch.object(sa, "bharatstock_get") as get:
+            self.assertIsNone(sa.bharatstock_ttm_eps("COFORGE.NS", "auto", []))
+        get.assert_not_called()
+
+    def test_bharatstock_stops_at_the_daily_cap(self):
+        with mock.patch.object(sa, "BHARATSTOCK_API_KEY", "bsk_live_test"), \
+                mock.patch.object(sa, "BHARATSTOCK_DAILY_CAP", 5), \
+                mock.patch.object(sa, "_bharatstock_quota_used", return_value=5), \
+                mock.patch.object(sa, "bharatstock_get") as get:
+            self.assertIsNone(sa.bharatstock_ttm_eps("COFORGE.NS", "auto", []))
+        get.assert_not_called()
+
+    def test_bharatstock_turns_off_on_a_bad_key(self):
+        with mock.patch.object(sa, "BHARATSTOCK_API_KEY", "bsk_live_bad"), \
+                mock.patch.object(sa, "_bharatstock_quota_used", return_value=0), \
+                mock.patch.object(sa, "_bharatstock_quota_store"), \
+                mock.patch.object(sa, "_BHARATSTOCK_DISABLED", False), \
+                mock.patch.object(sa, "bharatstock_get", return_value=mock.Mock(status_code=401)):
+            self.assertIsNone(sa.bharatstock_ttm_eps("COFORGE.NS", "auto", []))
+            self.assertTrue(sa._BHARATSTOCK_DISABLED)
+
     def test_forward_pe_always_divides_the_panel_close_by_the_panel_eps(self):
         # Every source reports its own multiple against its own close; the panel must show
         # one that equals the price it displays over the EPS tile beside it.

@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -221,10 +222,24 @@ FUNDAMENTAL_KEYS = (
     "eps_forward_note",
 )
 
-# Bumped whenever a cached payload's meaning changes. v7 rebuilds the trailing PE from
-# the analysed close over the TTM EPS shown instead of a source's snapshot multiple,
-# preferring TradingView's TTM earnings when it answers.
-FUNDAMENTALS_CACHE_PREFIX = "v7:"
+# Bumped whenever a cached payload's meaning changes. v8 adds BharatStock's TTM EPS
+# as the fallback when TradingView is refused, and keeps v7's reconciled trailing PE.
+FUNDAMENTALS_CACHE_PREFIX = "v8:"
+
+# BharatStock answers a documented REST API from cloud hosts, so it can fill the TTM EPS
+# on a deployment that TradingView refuses. Its free plan allows 60 requests a day, so the
+# client keeps its own counter and stops below that. Without a key the panel simply keeps
+# Tickertape's TTM earnings.
+BHARATSTOCK_API_KEY = (os.environ.get("BHARATSTOCK_API_KEY") or "").strip()
+BHARATSTOCK_BASE = "https://bharatstockapi.com/v1"
+try:
+    BHARATSTOCK_DAILY_CAP = int(os.environ.get("BHARATSTOCK_DAILY_CAP") or 50)
+except ValueError:
+    BHARATSTOCK_DAILY_CAP = 50
+# Set once the key is rejected, so a bad key costs one request rather than one per symbol.
+_BHARATSTOCK_DISABLED = False
+_BHARATSTOCK_QUOTA_WARNED = False
+_BHARATSTOCK_LOCK = threading.Lock()
 
 # What yfinance's .info can still add when Tickertape does not carry a field. Yahoo
 # refuses some cloud hosts, so this only ever supplements the primary source.
@@ -712,6 +727,112 @@ def make_yfinance_ticker(symbol: str, ssl_verify: str, warnings: list[str]) -> y
         )
         return yf.Ticker(symbol, session=session)
     return yf.Ticker(symbol)
+
+
+def _bharatstock_quota_key() -> str:
+    return "quota:" + time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _bharatstock_quota_ttl() -> int:
+    """Seconds until the next UTC midnight, when the free plan's counter resets."""
+    now = dt.datetime.now(dt.timezone.utc)
+    midnight = (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int((midnight - now).total_seconds()) + 60
+
+
+def _bharatstock_quota_used() -> int:
+    used, _ = cache_get("bharatstock", _bharatstock_quota_key())
+    return int(used) if isinstance(used, (int, float)) else 0
+
+
+def _bharatstock_quota_store(count: int) -> None:
+    cache_set("bharatstock", _bharatstock_quota_key(), int(count), ttl_seconds=_bharatstock_quota_ttl())
+
+
+def _bharatstock_take_quota() -> bool:
+    """Reserve one request against today's budget, or answer False when it is spent."""
+    if not BHARATSTOCK_API_KEY or _BHARATSTOCK_DISABLED:
+        return False
+    with _BHARATSTOCK_LOCK:
+        used = _bharatstock_quota_used()
+        if used >= BHARATSTOCK_DAILY_CAP:
+            return False
+        _bharatstock_quota_store(used + 1)
+        return True
+
+
+def bharatstock_get(
+    path: str,
+    params: dict[str, Any] | None,
+    ssl_verify: str,
+    warnings: list[str],
+) -> requests.Response:
+    """GET from BharatStock, retrying without certificate checks in auto mode."""
+    verify = ssl_verify != "off"
+    url = BHARATSTOCK_BASE + path
+    headers = {"X-API-Key": BHARATSTOCK_API_KEY, "Accept": "application/json"}
+    try:
+        return requests.get(url, params=params, headers=headers, timeout=20, verify=verify)
+    except requests.exceptions.SSLError:
+        if ssl_verify != "auto":
+            raise
+        warnings.append(
+            "SSL certificate verification failed for BharatStock; retried with it disabled."
+        )
+        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
+        return requests.get(url, params=params, headers=headers, timeout=20, verify=False)
+
+
+def bharatstock_ttm_eps(symbol: str, ssl_verify: str, warnings: list[str]) -> float | None:
+    """TTM EPS from BharatStock, or None when the key is missing or the budget is spent.
+
+    BharatStock builds its trailing EPS from four consecutive quarters that share one
+    reporting basis and end at the latest reported quarter, so it tracks the consensus
+    figure where Tickertape's TTM window has run low (COFORGE, M&M). It answers a
+    documented API from cloud hosts, where TradingView does not.
+    """
+    global _BHARATSTOCK_DISABLED, _BHARATSTOCK_QUOTA_WARNED
+    if not BHARATSTOCK_API_KEY:
+        return None
+    base = symbol.split(".")[0].upper()
+    if not base or base.startswith("^"):
+        return None
+    if not _bharatstock_take_quota():
+        if not _BHARATSTOCK_QUOTA_WARNED:
+            _BHARATSTOCK_QUOTA_WARNED = True
+            warnings.append(
+                "BharatStock's daily request budget is spent; the TTM EPS falls back to Tickertape."
+            )
+        return None
+    exchange = "BSE" if symbol.upper().endswith(".BO") else "NSE"
+    response = bharatstock_get(f"/stocks/{base}", {"exchange": exchange}, ssl_verify, warnings)
+    if response.status_code == 401:
+        # The key is wrong or retired; stop asking so it costs one request, not one per stock.
+        _BHARATSTOCK_DISABLED = True
+        warnings.append("BharatStock rejected the API key; the TTM EPS falls back to Tickertape.")
+        return None
+    if response.status_code == 404:
+        return None
+    if response.status_code == 429:
+        # The upstream counter is spent even though ours is not; treat today as fully used.
+        _bharatstock_quota_store(BHARATSTOCK_DAILY_CAP)
+        return None
+    if response.status_code != 200:
+        raise RuntimeError(f"BharatStock quote failed: HTTP {response.status_code}")
+    payload = response.json() or {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    metrics = (data or {}).get("metrics") or {}
+    eps = safe_float(metrics.get("diluted_eps"))
+    if eps is None:
+        eps = safe_float(metrics.get("eps"))
+    if eps is None:
+        # Some filings carry no per-share line, but the trailing profit over the share
+        # count still divides into one.
+        eps = divide_or_none(
+            safe_float(metrics.get("net_profit_ttm")),
+            safe_float(metrics.get("shares_outstanding")),
+        )
+    return eps
 
 
 def parse_args() -> argparse.Namespace:
@@ -1241,6 +1362,18 @@ def extract_fundamentals(
         for key, value in estimate_fields.items():
             if fundamentals.get(key) is None:
                 fundamentals[key] = value
+
+    # TradingView refuses some cloud hosts, so its TTM EPS never arrives there and
+    # Tickertape's lower trailing window stands. BharatStock answers a documented API
+    # from cloud hosts, so it fills the TTM earnings when TradingView did not answer.
+    if estimates is None:
+        try:
+            bharatstock_eps = bharatstock_ttm_eps(symbol, ssl_verify, warnings)
+        except Exception as exc:
+            warnings.append(f"BharatStock fundamentals failed. ({exc})")
+            bharatstock_eps = None
+        if bharatstock_eps is not None:
+            fundamentals["eps_trailing"] = bharatstock_eps
 
     # TradingView refuses some cloud hosts outright, so one more keyless source is
     # asked for the estimate before the panel gives up on those two fields.

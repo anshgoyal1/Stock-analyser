@@ -18,3 +18,8 @@ services:
       # can be saved, cleared or overwritten by whoever holds the link.
       - key: WRITE_TOKEN
         sync: false
+      # Free BharatStock key (bsk_live_...). Set it in the Render dashboard; without it
+      # the TTM EPS falls back to Tickertape. BHARATSTOCK_DAILY_CAP defaults to 50,
+      # below the free plan's 60 requests a day.
+      - key: BHARATSTOCK_API_KEY
+        sync: false
